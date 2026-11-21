@@ -20,8 +20,6 @@ DEFINE_LOG_CATEGORY_STATIC(LogVersus, Log, All);
 
 namespace
 {
-	const FVector FarAway(1.0e7, 1.0e7, 0.0); // "no opponent to avoid"
-
 	TArray<TSharedPtr<FJsonValue>> ToJson(const FVector& V)
 	{
 		// One decimal (mm) is plenty and keeps messages small.
@@ -39,6 +37,28 @@ namespace
 		}
 		Out = FVector((*Values)[0]->AsNumber(), (*Values)[1]->AsNumber(), (*Values)[2]->AsNumber());
 		return true;
+	}
+
+	int32 TeamIndexOf(EMatchTeam Team)
+	{
+		return Team == EMatchTeam::Red ? 0 : 1;
+	}
+
+	FString JoinTeam(const TMap<int32, FMatchPlayer>& Players, EMatchTeam Team, const FString& Us)
+	{
+		TArray<FString> Names;
+		if (!Us.IsEmpty())
+		{
+			Names.Add(Us);
+		}
+		for (const TPair<int32, FMatchPlayer>& Player : Players)
+		{
+			if (Player.Value.Team == Team)
+			{
+				Names.Add(Player.Value.Name);
+			}
+		}
+		return Names.IsEmpty() ? FString(TEXT("-")) : FString::Join(Names, TEXT(", "));
 	}
 }
 
@@ -68,7 +88,7 @@ double AVersusMatch::Now() const
 	return GetWorld()->GetTimeSeconds();
 }
 
-void AVersusMatch::Begin(const FString& Room, const FString& Name, AEnemySpawner* InSpawner)
+void AVersusMatch::Begin(const FString& Room, const FString& Name, EMatchTeam InTeam, AEnemySpawner* InSpawner)
 {
 	Spawner = InSpawner;
 	UMatchSubsystem* Match = GetMatch();
@@ -78,7 +98,8 @@ void AVersusMatch::Begin(const FString& Room, const FString& Name, AEnemySpawner
 	}
 	StatusHandle = Match->OnStatusChanged.AddUObject(this, &AVersusMatch::HandleStatusChanged);
 	MessageHandle = Match->OnMessage.AddUObject(this, &AVersusMatch::HandleMessage);
-	Match->Join(Room, Name);
+	PlayerHandle = Match->OnPlayerChanged.AddUObject(this, &AVersusMatch::HandlePlayerChanged);
+	Match->Join(Room, Name, InTeam);
 }
 
 void AVersusMatch::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -87,6 +108,7 @@ void AVersusMatch::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	{
 		Match->OnStatusChanged.Remove(StatusHandle);
 		Match->OnMessage.Remove(MessageHandle);
+		Match->OnPlayerChanged.Remove(PlayerHandle);
 		Match->Leave();
 	}
 	if (AHandGun* Gun = BoundGun.Get())
@@ -98,15 +120,18 @@ void AVersusMatch::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	{
 		HudSpawner->SetHudOverride(false);
 	}
-	if (Remote)
+	for (TPair<int32, TObjectPtr<ARemotePlayer>>& Avatar : Avatars)
 	{
-		Remote->Destroy();
-		Remote = nullptr;
+		if (Avatar.Value)
+		{
+			Avatar.Value->Destroy();
+		}
 	}
+	Avatars.Reset();
 	Super::EndPlay(EndPlayReason);
 }
 
-// ---- Status ----
+// ---- Who's who ----
 
 EMatchStatus AVersusMatch::GetStatus() const
 {
@@ -114,22 +139,76 @@ EMatchStatus AVersusMatch::GetStatus() const
 	return Match ? Match->GetStatus() : EMatchStatus::Offline;
 }
 
-bool AVersusMatch::IsPaired() const
+bool AVersusMatch::IsInRoom() const
 {
 	const UMatchSubsystem* Match = GetMatch();
-	return Match && Match->IsPaired();
+	return Match && Match->IsInRoom();
 }
 
-int32 AVersusMatch::GetSlot() const
+EMatchTeam AVersusMatch::GetTeam() const
 {
 	const UMatchSubsystem* Match = GetMatch();
-	return Match ? Match->GetSlot() : -1;
+	return Match ? Match->GetLocalTeam() : EMatchTeam::Red;
 }
 
-FString AVersusMatch::GetPeerName() const
+int32 AVersusMatch::GetTeamIndex() const
+{
+	return TeamIndexOf(GetTeam());
+}
+
+bool AVersusMatch::IsEnemy(int32 Id) const
 {
 	const UMatchSubsystem* Match = GetMatch();
-	return Match && !Match->GetPeerName().IsEmpty() ? Match->GetPeerName() : FString(TEXT("THEM"));
+	const FMatchPlayer* Player = Match ? Match->FindPlayer(Id) : nullptr;
+	return Player && Player->Team != GetTeam();
+}
+
+bool AVersusMatch::IsHost() const
+{
+	const UMatchSubsystem* Match = GetMatch();
+	if (!Match || !Match->IsInRoom())
+	{
+		return false;
+	}
+	for (const TPair<int32, FMatchPlayer>& Player : Match->GetPlayers())
+	{
+		if (!Player.Value.bBot && Player.Key < Match->GetLocalId())
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool AVersusMatch::BothTeamsPresent() const
+{
+	const UMatchSubsystem* Match = GetMatch();
+	if (!Match)
+	{
+		return false;
+	}
+	bool bPresent[2] = { false, false };
+	bPresent[GetTeamIndex()] = true;
+	for (const TPair<int32, FMatchPlayer>& Player : Match->GetPlayers())
+	{
+		bPresent[TeamIndexOf(Player.Value.Team)] = true;
+	}
+	return bPresent[0] && bPresent[1];
+}
+
+int32 AVersusMatch::GetRematchWaitingCount() const
+{
+	const UMatchSubsystem* Match = GetMatch();
+	if (!Match)
+	{
+		return 0;
+	}
+	int32 Waiting = RematchRequests.Contains(Match->GetLocalId()) ? 0 : 1;
+	for (const TPair<int32, FMatchPlayer>& Player : Match->GetPlayers())
+	{
+		Waiting += RematchRequests.Contains(Player.Key) ? 0 : 1;
+	}
+	return Waiting;
 }
 
 FString AVersusMatch::DescribeStatus() const
@@ -141,96 +220,189 @@ FString AVersusMatch::DescribeStatus() const
 	}
 	switch (Match->GetStatus())
 	{
-	case EMatchStatus::Connecting: return FString::Printf(TEXT("Connecting to room %s..."), *Match->GetRoom());
-	case EMatchStatus::Waiting:    return FString::Printf(TEXT("Room %s: waiting for an opponent"), *Match->GetRoom());
+	case EMatchStatus::Connecting:
+	case EMatchStatus::Browsing:
+		return FString::Printf(TEXT("Connecting to room %s..."), *Match->GetRoom());
+	case EMatchStatus::Waiting:
 	case EMatchStatus::Paired:
 	{
 		const FString Ping = Match->GetRoundTripMs() >= 0.f ? FString::Printf(TEXT("   ping %.0f ms"), Match->GetRoundTripMs()) : FString();
-		return FString::Printf(TEXT("Room %s vs %s%s\n%s"), *Match->GetRoom(), *Match->GetPeerName(), *Ping, *GetScoreLine());
+		const FString You = TEXT("YOU");
+		FString Text = FString::Printf(TEXT("Room %s%s\nRED: %s\nBLUE: %s"), *Match->GetRoom(), *Ping,
+			*JoinTeam(Match->GetPlayers(), EMatchTeam::Red, GetTeam() == EMatchTeam::Red ? You : FString()),
+			*JoinTeam(Match->GetPlayers(), EMatchTeam::Blue, GetTeam() == EMatchTeam::Blue ? You : FString()));
+		if (!bRoundActive)
+		{
+			Text += TEXT("\nWaiting for players on both teams");
+		}
+		return Text;
 	}
-	case EMatchStatus::Error:      return TEXT("Error: ") + Match->GetLastError();
-	default:                       return TEXT("Offline");
+	case EMatchStatus::Error:
+		return TEXT("Error: ") + Match->GetLastError();
+	default:
+		return TEXT("Offline");
 	}
 }
 
 FString AVersusMatch::GetScoreLine() const
 {
-	return FString::Printf(TEXT("YOU %d : %d %s"), MyKills, TheirKills, *GetPeerName());
+	return FString::Printf(TEXT("RED %d : %d BLUE"), TeamKills[0], TeamKills[1]);
 }
 
 FString AVersusMatch::GetResultTitle() const
 {
-	return MyKills > TheirKills ? TEXT("YOU WIN") : MyKills < TheirKills ? TEXT("YOU LOSE") : TEXT("DRAW");
+	return TeamKills[0] > TeamKills[1] ? TEXT("RED WINS") : TeamKills[0] < TeamKills[1] ? TEXT("BLUE WINS") : TEXT("DRAW");
 }
+
+FString AVersusMatch::GetResultSubtitle() const
+{
+	const int32 Ours = TeamKills[GetTeamIndex()];
+	const int32 Theirs = TeamKills[1 - GetTeamIndex()];
+	return FString::Printf(TEXT("%s      %s"), Ours > Theirs ? TEXT("YOU WIN") : Ours < Theirs ? TEXT("YOU LOSE") : TEXT("DRAW"), *GetScoreLine());
+}
+
+FString AVersusMatch::GetKillerName() const
+{
+	const UMatchSubsystem* Match = GetMatch();
+	const FMatchPlayer* Killer = Match ? Match->FindPlayer(KillerId) : nullptr;
+	return Killer ? Killer->Name : FString(TEXT("the enemy"));
+}
+
+// ---- Connection / players ----
 
 void AVersusMatch::HandleStatusChanged()
 {
-	if (IsPaired())
+	SyncAvatars();
+	if (!IsInRoom())
 	{
-		EnsureRemotePlayer();
-		if (!bWasPaired)
-		{
-			// Both players are here (first time, or they came back): a fresh round for both.
-			bWasPaired = true;
-			StartRound();
-			return; // StartRound broadcasts
-		}
-	}
-	else
-	{
-		bWasPaired = false;
 		bRoundActive = false;
-		if (Remote)
-		{
-			// They left (or we lost the connection): take the avatar away; a new one appears if they come back.
-			Remote->Destroy();
-			Remote = nullptr;
-		}
 	}
 	OnEvent.Broadcast(EVersusEvent::Status);
 }
 
-void AVersusMatch::EnsureRemotePlayer()
+void AVersusMatch::HandlePlayerChanged(int32 Id, bool bJoined)
 {
-	if (Remote || !RemotePlayerClass)
+	SyncAvatars();
+	if (bJoined && IsHost() && bRoundActive)
 	{
-		return;
+		SendRound(TEXT("sync"), Id); // catch the newcomer up with the round in progress
 	}
-	FActorSpawnParameters Params;
-	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	Remote = GetWorld()->SpawnActor<ARemotePlayer>(RemotePlayerClass, FTransform::Identity, Params);
-	if (Remote)
+	RematchRequests.Remove(Id);
+	OnEvent.Broadcast(EVersusEvent::Status);
+}
+
+void AVersusMatch::SyncAvatars()
+{
+	const UMatchSubsystem* Match = GetMatch();
+	const TMap<int32, FMatchPlayer> Empty;
+	const TMap<int32, FMatchPlayer>& Players = Match && Match->IsInRoom() ? Match->GetPlayers() : Empty;
+	// Remove avatars of players who left.
+	for (auto It = Avatars.CreateIterator(); It; ++It)
 	{
-		Remote->SetPlayerName(GetPeerName());
-		Remote->OnShot.AddUObject(this, &AVersusMatch::HandleRemoteShotByUs);
+		if (!Players.Contains(It.Key()))
+		{
+			if (It.Value())
+			{
+				It.Value()->Destroy();
+			}
+			It.RemoveCurrent();
+		}
 	}
+	// Add avatars for new players.
+	for (const TPair<int32, FMatchPlayer>& Player : Players)
+	{
+		if (Avatars.Contains(Player.Key) || !RemotePlayerClass)
+		{
+			continue;
+		}
+		FActorSpawnParameters Params;
+		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		ARemotePlayer* Avatar = GetWorld()->SpawnActor<ARemotePlayer>(RemotePlayerClass, FTransform::Identity, Params);
+		if (Avatar)
+		{
+			Avatar->SetPlayerName(Player.Value.Name);
+			Avatar->SetTeam(Player.Value.Team);
+			Avatar->OnShot.AddUObject(this, &AVersusMatch::HandleAvatarShot, Player.Key);
+			Avatars.Add(Player.Key, Avatar);
+		}
+	}
+}
+
+ARemotePlayer* AVersusMatch::FindAvatar(int32 Id) const
+{
+	const TObjectPtr<ARemotePlayer>* Avatar = Avatars.Find(Id);
+	return Avatar ? Avatar->Get() : nullptr;
 }
 
 // ---- Round rules ----
 
-void AVersusMatch::StartRound()
+void AVersusMatch::UpdateHost()
+{
+	if (!IsHost())
+	{
+		return;
+	}
+	const bool bBothTeams = BothTeamsPresent();
+	if (!bRoundActive && !bRoundOver && bBothTeams)
+	{
+		StartRound(RoundTime);
+		SendRound(TEXT("start")); // after StartRound: it sends the fresh timer and zero scores
+	}
+	else if (bRoundActive && !bBothTeams)
+	{
+		// A team emptied: stop and wait for players (a fresh round starts when both teams are back).
+		bRoundActive = false;
+		bRoundOver = false;
+		SendRound(TEXT("wait"));
+		OnEvent.Broadcast(EVersusEvent::Status);
+	}
+	else if (bRoundOver && bBothTeams && GetRematchWaitingCount() == 0)
+	{
+		StartRound(RoundTime);
+		SendRound(TEXT("start")); // after StartRound: it sends the fresh timer and zero scores
+	}
+}
+
+void AVersusMatch::SendRound(const TCHAR* Stage, int32 To) const
+{
+	const TSharedRef<FJsonObject> Round = MakeShared<FJsonObject>();
+	Round->SetStringField(TEXT("s"), Stage);
+	Round->SetNumberField(TEXT("time"), FMath::Max(0.0, RoundEndTime - Now()));
+	Round->SetNumberField(TEXT("red"), TeamKills[0]);
+	Round->SetNumberField(TEXT("blue"), TeamKills[1]);
+	Round->SetBoolField(TEXT("over"), bRoundOver);
+	if (To >= 0)
+	{
+		Round->SetNumberField(TEXT("to"), To);
+	}
+	Send(TEXT("round"), Round);
+}
+
+void AVersusMatch::StartRound(float TimeLeft)
 {
 	bRoundActive = true;
 	bRoundOver = false;
 	bDead = false;
 	bWantRematch = false;
-	bPeerWantsRematch = false;
+	RematchRequests.Reset();
 	Health = MaxHealth;
-	MyKills = 0;
-	TheirKills = 0;
-	RoundEndTime = Now() + RoundTime;
+	TeamKills[0] = TeamKills[1] = 0;
+	RoundEndTime = Now() + TimeLeft;
 	SpawnTime = Now();
 	SetGunEnabled(true);
-	if (Remote)
+	for (TPair<int32, TObjectPtr<ARemotePlayer>>& Avatar : Avatars)
 	{
-		Remote->SetDead(false); // they start their round alive too
+		if (Avatar.Value)
+		{
+			Avatar.Value->SetDead(false); // everyone starts the round alive
+		}
 	}
 	if (AEnemySpawner* HudSpawner = Spawner.Get())
 	{
-		HudSpawner->RespawnFreeRoam(GetSlot(), FarAway);
+		HudSpawner->RespawnFreeRoam(GetTeamIndex(), {}); // our team's start
 	}
 	SendSimple(TEXT("spawn"));
-	UE_LOG(LogVersus, Log, TEXT("Round started vs %s"), *GetPeerName());
+	UE_LOG(LogVersus, Log, TEXT("Round started (%s), %.0f s"), *MatchTeamName(GetTeam()), TimeLeft);
 	OnEvent.Broadcast(EVersusEvent::RoundStarted);
 }
 
@@ -241,16 +413,24 @@ void AVersusMatch::EndRound()
 		return;
 	}
 	bRoundOver = true;
-	// The results menu is operated by shooting it, and the round usually ends with someone dead: give the gun back
-	// (hits don't count between rounds).
+	// The results menu is operated by buttons now, but the gun comes back so you're not left unarmed / hidden.
 	SetGunEnabled(true);
+	if (IsHost())
+	{
+		SendRound(TEXT("over"));
+	}
 	UE_LOG(LogVersus, Log, TEXT("Round over: %s (%s)"), *GetResultTitle(), *GetScoreLine());
 	OnEvent.Broadcast(EVersusEvent::RoundOver);
 }
 
+void AVersusMatch::AddKillAgainst(EMatchTeam VictimTeam)
+{
+	++TeamKills[1 - TeamIndexOf(VictimTeam)];
+}
+
 void AVersusMatch::CheckForWinner()
 {
-	if (MyKills >= KillsToWin || TheirKills >= KillsToWin)
+	if (TeamKills[0] >= KillsToWin || TeamKills[1] >= KillsToWin)
 	{
 		EndRound();
 	}
@@ -258,24 +438,22 @@ void AVersusMatch::CheckForWinner()
 
 void AVersusMatch::RequestRematch()
 {
-	if (!bRoundOver || bWantRematch)
+	const UMatchSubsystem* Match = GetMatch();
+	if (!bRoundOver || bWantRematch || !Match)
 	{
 		return;
 	}
 	bWantRematch = true;
+	RematchRequests.Add(Match->GetLocalId());
 	SendSimple(TEXT("rematch"));
-	if (bPeerWantsRematch)
-	{
-		StartRound();
-		return;
-	}
+	UpdateHost(); // the host may be the last to ask
 	OnEvent.Broadcast(EVersusEvent::Status);
 }
 
-void AVersusMatch::TakeHit(float Damage, bool bHeadshot)
+void AVersusMatch::TakeHit(float Damage, bool bHeadshot, int32 From)
 {
-	// The victim (us) decides: no damage between rounds, while dead, or just after respawning.
-	if (!bRoundActive || bRoundOver || bDead || Now() < SpawnTime + SpawnProtection)
+	// The victim (us) decides: no damage between rounds, while dead, just after respawning, or from a teammate.
+	if (!bRoundActive || bRoundOver || bDead || Now() < SpawnTime + SpawnProtection || !IsEnemy(From))
 	{
 		return;
 	}
@@ -294,9 +472,10 @@ void AVersusMatch::TakeHit(float Damage, bool bHeadshot)
 			PC->SetHapticsByValue(0.f, 0.f, EControllerHand::Right);
 		}), 0.25f, false);
 	}
-	UE_LOG(LogVersus, Log, TEXT("They hit us (%s, %.0f) -> %.0f HP"), bHeadshot ? TEXT("head") : TEXT("body"), Damage, Health);
+	UE_LOG(LogVersus, Log, TEXT("Hit by #%d (%s, %.0f) -> %.0f HP"), From, bHeadshot ? TEXT("head") : TEXT("body"), Damage, Health);
 	if (Health <= 0.f)
 	{
+		KillerId = From;
 		Die();
 	}
 }
@@ -305,9 +484,11 @@ void AVersusMatch::Die()
 {
 	bDead = true;
 	DeathTime = Now();
-	++TheirKills;
+	AddKillAgainst(GetTeam());
 	SetGunEnabled(false);
-	SendSimple(TEXT("died"));
+	const TSharedRef<FJsonObject> Died = MakeShared<FJsonObject>();
+	Died->SetNumberField(TEXT("by"), KillerId);
+	Send(TEXT("died"), Died);
 	UE_LOG(LogVersus, Log, TEXT("We died (%s)"), *GetScoreLine());
 	OnEvent.Broadcast(EVersusEvent::Died);
 	CheckForWinner();
@@ -320,16 +501,24 @@ void AVersusMatch::Respawn()
 	SpawnTime = Now();
 	if (AEnemySpawner* HudSpawner = Spawner.Get())
 	{
-		HudSpawner->RespawnFreeRoam(GetSlot(), GetOpponentLocation());
+		HudSpawner->RespawnFreeRoam(GetTeamIndex(), GetEnemyLocations());
 	}
 	SetGunEnabled(true);
 	SendSimple(TEXT("spawn"));
 	OnEvent.Broadcast(EVersusEvent::Respawned);
 }
 
-FVector AVersusMatch::GetOpponentLocation() const
+TArray<FVector> AVersusMatch::GetEnemyLocations() const
 {
-	return Remote && !Remote->IsHidden() ? Remote->GetActorLocation() : FarAway;
+	TArray<FVector> Enemies;
+	for (const TPair<int32, TObjectPtr<ARemotePlayer>>& Avatar : Avatars)
+	{
+		if (Avatar.Value && !Avatar.Value->IsHidden() && IsEnemy(Avatar.Key))
+		{
+			Enemies.Add(Avatar.Value->GetActorLocation());
+		}
+	}
+	return Enemies;
 }
 
 void AVersusMatch::SetGunEnabled(bool bEnabled)
@@ -340,7 +529,7 @@ void AVersusMatch::SetGunEnabled(bool bEnabled)
 		Gun->SetCanFire(bEnabled);
 		if (bEnabled)
 		{
-			Gun->Refill(); // new round / respawn / results menu: start with a full magazine
+			Gun->Refill(); // new round / respawn: start with a full magazine
 		}
 	}
 }
@@ -365,6 +554,7 @@ void AVersusMatch::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 	BindGun(); // the gun can be spawned after the match
+	UpdateHost();
 
 	if (bRoundActive && !bRoundOver)
 	{
@@ -394,16 +584,17 @@ void AVersusMatch::UpdateHud()
 	{
 		return;
 	}
+	const FString Team = MatchTeamName(GetTeam());
 	if (!bRoundActive)
 	{
-		HudSpawner->SetHudOverride(true, GetScoreLine(), TEXT("WAITING"));
+		HudSpawner->SetHudOverride(true, GetScoreLine(), Team + TEXT("   WAITING"));
 		return;
 	}
 	const int32 Remaining = FMath::Max(0, FMath::CeilToInt(RoundEndTime - Now()));
 	const FString Time = FString::Printf(TEXT("%d:%02d"), Remaining / 60, Remaining % 60);
-	const FString Right = bRoundOver ? TEXT("ROUND OVER")
-		: bDead ? FString(TEXT("DOWN   ")) + Time
-		: FString::Printf(TEXT("HP %.0f   %s"), Health, *Time);
+	const FString Right = bRoundOver ? Team + TEXT("   ROUND OVER")
+		: bDead ? FString::Printf(TEXT("%s   DOWN   %s"), *Team, *Time)
+		: FString::Printf(TEXT("%s   HP %.0f   %s"), *Team, Health, *Time);
 	HudSpawner->SetHudOverride(true, GetScoreLine(), Right, bDead || (!bRoundOver && Health <= LowHealth));
 }
 
@@ -412,7 +603,8 @@ void AVersusMatch::SendPose()
 	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
 	const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
 	const UCameraComponent* Camera = Pawn ? Pawn->FindComponentByClass<UCameraComponent>() : nullptr;
-	if (!IsPaired() || !Camera)
+	const UMatchSubsystem* Match = GetMatch();
+	if (!Match || !Match->IsPaired() || !Camera)
 	{
 		return;
 	}
@@ -447,9 +639,10 @@ void AVersusMatch::HandleLocalShot(const FVector& Muzzle, const FVector& End)
 	Send(TEXT("shot"), Shot);
 }
 
-void AVersusMatch::HandleRemoteShotByUs(float GunDamage, bool bHeadshot)
+void AVersusMatch::HandleAvatarShot(float GunDamage, bool bHeadshot, int32 TargetId)
 {
-	if (!bRoundActive || bRoundOver || bDead)
+	// No friendly fire, nothing between rounds or while dead.
+	if (!bRoundActive || bRoundOver || bDead || !IsEnemy(TargetId))
 	{
 		return;
 	}
@@ -457,68 +650,117 @@ void AVersusMatch::HandleRemoteShotByUs(float GunDamage, bool bHeadshot)
 	const float Damage = bHeadshot ? HeadDamage : BodyDamage;
 	UGameplayStatics::PlaySound2D(this, HitLandedSound, bHeadshot ? 1.f : 0.6f, bHeadshot ? 1.f : 1.3f);
 	const TSharedRef<FJsonObject> Hit = MakeShared<FJsonObject>();
+	Hit->SetNumberField(TEXT("to"), TargetId);
 	Hit->SetNumberField(TEXT("d"), Damage);
 	Hit->SetNumberField(TEXT("h"), bHeadshot ? 1 : 0);
 	Send(TEXT("hit"), Hit);
-	UE_LOG(LogVersus, Log, TEXT("We hit them (%s, %.0f)"), bHeadshot ? TEXT("head") : TEXT("body"), Damage);
+	UE_LOG(LogVersus, Log, TEXT("We hit #%d (%s, %.0f)"), TargetId, bHeadshot ? TEXT("head") : TEXT("body"), Damage);
 }
 
-void AVersusMatch::HandleMessage(const FString& Type, const TSharedRef<FJsonObject>& Message)
+void AVersusMatch::HandleMessage(const FString& Type, int32 From, const TSharedRef<FJsonObject>& Message)
 {
+	const UMatchSubsystem* Match = GetMatch();
+	if (!Match)
+	{
+		return;
+	}
+	ARemotePlayer* Avatar = FindAvatar(From);
 	if (Type == TEXT("pose"))
 	{
 		FVector Location, Angles;
 		double SenderTime = 0.0;
-		if (Remote && Message->TryGetNumberField(TEXT("tm"), SenderTime) && FromJson(Message, TEXT("p"), Location) && FromJson(Message, TEXT("r"), Angles))
+		if (Avatar && Message->TryGetNumberField(TEXT("tm"), SenderTime) && FromJson(Message, TEXT("p"), Location) && FromJson(Message, TEXT("r"), Angles))
 		{
-			Remote->PushPose(SenderTime, Location, FRotator(Angles.X, Angles.Y, Angles.Z));
+			Avatar->PushPose(SenderTime, Location, FRotator(Angles.X, Angles.Y, Angles.Z));
 		}
 	}
 	else if (Type == TEXT("shot"))
 	{
-		FVector From, To;
-		if (Remote && FromJson(Message, TEXT("a"), From) && FromJson(Message, TEXT("b"), To))
+		FVector A, B;
+		if (Avatar && FromJson(Message, TEXT("a"), A) && FromJson(Message, TEXT("b"), B))
 		{
-			Remote->ShowShot(From, To);
+			Avatar->ShowShot(A, B);
 		}
 	}
 	else if (Type == TEXT("hit"))
 	{
+		int32 To = -1;
 		double Damage = BodyDamage;
+		Message->TryGetNumberField(TEXT("to"), To);
 		Message->TryGetNumberField(TEXT("d"), Damage);
-		TakeHit(static_cast<float>(Damage), Message->GetNumberField(TEXT("h")) > 0.0);
+		if (To == Match->GetLocalId())
+		{
+			TakeHit(static_cast<float>(Damage), Message->GetNumberField(TEXT("h")) > 0.0, From);
+		}
 	}
 	else if (Type == TEXT("died"))
 	{
-		if (!bRoundActive || bRoundOver)
+		const FMatchPlayer* Victim = Match->FindPlayer(From);
+		if (!Victim || !bRoundActive || bRoundOver)
 		{
 			return;
 		}
-		++MyKills;
-		UGameplayStatics::PlaySound2D(this, KillSound);
-		if (Remote)
+		AddKillAgainst(Victim->Team);
+		int32 By = -1;
+		Message->TryGetNumberField(TEXT("by"), By);
+		if (By == Match->GetLocalId())
 		{
-			Remote->SetDead(true);
+			UGameplayStatics::PlaySound2D(this, KillSound);
+			UE_LOG(LogVersus, Log, TEXT("We killed %s (%s)"), *Victim->Name, *GetScoreLine());
 		}
-		UE_LOG(LogVersus, Log, TEXT("We killed them (%s)"), *GetScoreLine());
+		if (Avatar)
+		{
+			Avatar->SetDead(true);
+		}
 		OnEvent.Broadcast(EVersusEvent::Score);
 		CheckForWinner();
 	}
 	else if (Type == TEXT("spawn"))
 	{
-		if (Remote)
+		if (Avatar)
 		{
-			Remote->SetDead(false); // snap to their new position on the next pose
+			Avatar->SetDead(false); // snap to their new position on the next pose
 		}
 	}
 	else if (Type == TEXT("rematch"))
 	{
-		bPeerWantsRematch = true;
-		if (bRoundOver && bWantRematch)
-		{
-			StartRound();
-			return;
-		}
+		RematchRequests.Add(From);
+		UpdateHost();
 		OnEvent.Broadcast(EVersusEvent::Status);
+	}
+	else if (Type == TEXT("round"))
+	{
+		const FString Stage = Message->GetStringField(TEXT("s"));
+		const float TimeLeft = static_cast<float>(Message->GetNumberField(TEXT("time")));
+		int32 To = -1;
+		Message->TryGetNumberField(TEXT("to"), To);
+		if (Stage == TEXT("start"))
+		{
+			StartRound(TimeLeft);
+		}
+		else if (Stage == TEXT("sync") && To == Match->GetLocalId())
+		{
+			// Joined mid-round: play the rest of it with the current score.
+			StartRound(TimeLeft);
+			TeamKills[0] = static_cast<int32>(Message->GetNumberField(TEXT("red")));
+			TeamKills[1] = static_cast<int32>(Message->GetNumberField(TEXT("blue")));
+			if (Message->GetBoolField(TEXT("over")))
+			{
+				EndRound();
+			}
+		}
+		else if (Stage == TEXT("over"))
+		{
+			// The host's word on the final score (in case a late message made ours differ).
+			TeamKills[0] = static_cast<int32>(Message->GetNumberField(TEXT("red")));
+			TeamKills[1] = static_cast<int32>(Message->GetNumberField(TEXT("blue")));
+			EndRound();
+		}
+		else if (Stage == TEXT("wait"))
+		{
+			bRoundActive = false;
+			bRoundOver = false;
+			OnEvent.Broadcast(EVersusEvent::Status);
+		}
 	}
 }

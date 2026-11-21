@@ -11,7 +11,8 @@ Each mode (game level) has its own board. "mode" defaults to "arena" (builds bef
        header X-Signature: hex HMAC-SHA1(LEADERBOARD_SECRET, raw body)   (required if a secret is set)
   GET  /                         -> simple HTML table
   GET  /healthz                  -> "ok"
-  GET  /ws/v1/match  (WebSocket) -> versus relay, see relay.py
+  GET  /ws/v2/match  (WebSocket) -> versus relay (Red vs Blue), see relay.py
+  GET  /ws/v1/match  (WebSocket) -> old 1v1 relay for v0.5 clients, see relay_v1.py
 
 The HMAC key ships inside the game, so it only stops casual junk, not a determined cheat. For a handful
 of testers that is the right trade-off; the plausibility checks below catch the obviously impossible.
@@ -35,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import relay
+import relay_v1
 
 SECRET = os.environ.get("LEADERBOARD_SECRET", "").encode("utf-8")
 DB_PATH = os.environ.get("LEADERBOARD_DB", "/data/leaderboard.sqlite3")
@@ -50,7 +52,8 @@ MAX_KILLS_PER_SECOND = 3.0
 #   streets = AStreetSpawner finish bonus: 1000 + 500 x 5 lives + 10 x 180 s under par.
 #   <level>_gun = the same level played with the hand gun instead of the optic blast (own board, same rules).
 STREETS_BONUS = 1000 + 500 * 5 + 10 * 180
-MODES = {"arena": 0, "streets": STREETS_BONUS, "streets_gun": STREETS_BONUS}
+MODES = {"arena": 0, "arena_gun": 0, "streets": STREETS_BONUS, "streets_gun": STREETS_BONUS,
+         "kasbah": STREETS_BONUS, "kasbah_gun": STREETS_BONUS}  # Kasbah solo: same finish rules as Streets
 DEFAULT_MODE = "arena"
 RATE_LIMIT_PER_MINUTE = 30
 
@@ -166,6 +169,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlparse(self.path)
+        if url.path == relay_v1.PATH and relay_v1.is_upgrade(self):  # v0.5 clients
+            relay_v1.handle(self, self.client_ip())
+            return
         if url.path == relay.PATH and relay.is_upgrade(self):
             relay.handle(self, self.client_ip())
             return

@@ -1,21 +1,24 @@
 """
-Cyclopean versus relay: two-player rooms over WebSocket (RFC 6455), Python standard library only.
+Cyclopean versus relay: Red vs Blue rooms over WebSocket (RFC 6455), Python standard library only.
 
-Served by the leaderboard process at  GET /ws/v1/match  (Upgrade: websocket), so it shares the port and the
-Cloudflare tunnel. The server doesn't run the game: each headset simulates its own world and the relay just passes
-JSON messages between the two players in a room.
+Served by the leaderboard process at  GET /ws/v2/match  (Upgrade: websocket; v0.5 clients use relay_v1.py at /ws/v1/match), so it shares the port and the
+Cloudflare tunnel. The server doesn't run the game: each headset simulates its own world and the relay passes JSON
+messages between the players in a room (one of the game clients acts as the round host, see VersusMatch.cpp).
 
 Client -> server (text frames, one JSON object each, "t" = type):
-  {"t":"join", "room":"ABC", "name":"XYZ", "v":1}   first message; room/name are 3 x A-Z/0-9, v = protocol version
-  {"t":"ping", "c":<anything>}                       -> {"t":"pong", "c":<same>}   (round-trip time, keep-alive)
-  {"t":<anything else>, ...}                         relayed unchanged to the other player in the room
+  {"t":"peek", "room":"ABC"}                          -> {"t":"room", "room":"ABC", "red":[names], "blue":[names],
+                                                          "max":4}   (allowed before joining; for the team picker)
+  {"t":"join", "room":"ABC", "name":"XYZ", "team":"red"|"blue", "v":2, "bot":false}
+                                                       room/name are 3 x A-Z/0-9, v = protocol version
+  {"t":"ping", "c":<anything>}                        -> {"t":"pong", "c":<same>}   (round-trip time, keep-alive)
+  {"t":<anything else>, ...}                          relayed to everyone else in the room with "from": <sender id>
 Server -> client:
-  {"t":"joined", "room":"ABC", "slot":0|1, "peer":"XYZ"|null}
-  {"t":"peer", "name":"XYZ"}      the other player arrived
-  {"t":"left"}                    the other player went away (the room stays open for them to come back)
-  {"t":"error", "msg":"..."}      then the connection is closed
+  {"t":"joined", "room":"ABC", "id":n, "team":"red", "players":[{"id","name","team","bot"}...]}   (the others)
+  {"t":"peer", "id":n, "name":"XYZ", "team":"blue", "bot":false}    someone arrived
+  {"t":"left", "id":n}                                               someone went away
+  {"t":"error", "msg":"..."}                                         then the connection is closed
 
-Limits (a handful of testers, but it's on the internet): frame size, messages per second, rooms, idle timeout.
+Limits (a handful of testers, but it's on the internet): frame size, messages per second, rooms, team size, idle.
 """
 
 import base64
@@ -26,16 +29,18 @@ import struct
 import threading
 import time
 
-PROTOCOL = 1
-PATH = "/ws/v1/match"
+PROTOCOL = 2
+PATH = "/ws/v2/match"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_FRAME = 4096          # bytes; poses are ~100
 MAX_MSGS_PER_SEC = 120    # 30 Hz poses + events, with headroom
 MAX_ROOMS = 50
+MAX_PER_TEAM = 4
+TEAMS = ("red", "blue")
 IDLE_TIMEOUT = 45         # seconds without any frame (clients ping every few seconds)
 CODE_RE = re.compile(r"^[A-Z0-9]{3}$")
 
-_rooms = {}               # code -> [Conn | None, Conn | None]
+_rooms = {}               # code -> {"next_id": int, "players": {id: Conn}}
 _rooms_lock = threading.Lock()
 
 
@@ -50,10 +55,15 @@ class Conn:
         self.ip = ip
         self.send_lock = threading.Lock()
         self.room = None
-        self.slot = None
+        self.id = None
+        self.team = None
         self.name = "???"
+        self.bot = False
         self.window_start = time.monotonic()
         self.window_count = 0
+
+    def info(self):
+        return {"id": self.id, "name": self.name, "team": self.team, "bot": self.bot}
 
     # ---- framing ----
 
@@ -122,22 +132,30 @@ class Conn:
 
 # ---- rooms ----
 
-def _join(conn, room, name):
+def _room_summary(room):
     with _rooms_lock:
-        slots = _rooms.get(room)
-        if slots is None:
+        players = list(_rooms[room]["players"].values()) if room in _rooms else []
+    return {t: [p.name for p in players if p.team == t] for t in TEAMS}
+
+
+def _join(conn, room, name, team, bot):
+    with _rooms_lock:
+        data = _rooms.get(room)
+        if data is None:
             if len(_rooms) >= MAX_ROOMS:
                 return "server full"
-            slots = _rooms[room] = [None, None]
-        if None not in slots:
-            return "room full"
-        conn.slot = slots.index(None)
-        slots[conn.slot] = conn
-        conn.room, conn.name = room, name
-        peer = slots[1 - conn.slot]
-    conn.send({"t": "joined", "room": room, "slot": conn.slot, "peer": peer.name if peer else None})
-    if peer:
-        peer.send({"t": "peer", "name": name})
+            data = _rooms[room] = {"next_id": 1, "players": {}}
+        if sum(1 for p in data["players"].values() if p.team == team) >= MAX_PER_TEAM:
+            return f"{team} team is full"
+        conn.id = data["next_id"]
+        data["next_id"] += 1
+        conn.room, conn.name, conn.team, conn.bot = room, name, team, bot
+        others = [p for p in data["players"].values()]
+        data["players"][conn.id] = conn
+    conn.send({"t": "joined", "room": room, "id": conn.id, "team": team, "players": [p.info() for p in others]})
+    arrival = dict(conn.info(), t="peer")
+    for p in others:
+        p.send(arrival)
     return None
 
 
@@ -145,27 +163,27 @@ def _leave(conn):
     if conn.room is None:
         return
     with _rooms_lock:
-        slots = _rooms.get(conn.room)
-        peer = None
-        if slots and slots[conn.slot] is conn:
-            slots[conn.slot] = None
-            peer = slots[1 - conn.slot]
-            if peer is None:
+        data = _rooms.get(conn.room)
+        others = []
+        if data and data["players"].get(conn.id) is conn:
+            del data["players"][conn.id]
+            others = list(data["players"].values())
+            if not others:
                 del _rooms[conn.room]
         conn.room = None
-    if peer:
-        peer.send({"t": "left"})
+    for p in others:
+        p.send({"t": "left", "id": conn.id})
 
 
-def _peer(conn):
+def _others(conn):
     with _rooms_lock:
-        slots = _rooms.get(conn.room)
-        return slots[1 - conn.slot] if slots else None
+        data = _rooms.get(conn.room)
+        return [p for p in data["players"].values() if p is not conn] if data else []
 
 
 def stats():
     with _rooms_lock:
-        return {"rooms": len(_rooms), "players": sum(1 for s in _rooms.values() for c in s if c)}
+        return {"rooms": len(_rooms), "players": sum(len(r["players"]) for r in _rooms.values())}
 
 
 # ---- entry point from the HTTP handler ----
@@ -206,24 +224,31 @@ def handle(handler, ip):
 
             if kind == "ping":
                 conn.send({"t": "pong", "c": msg.get("c")})
+            elif kind == "peek" and conn.room is None:
+                room = str(msg.get("room", ""))
+                if not CODE_RE.match(room):
+                    conn.send({"t": "error", "msg": "bad room"})
+                    raise Closed()
+                conn.send(dict(_room_summary(room), t="room", room=room, max=MAX_PER_TEAM))
             elif conn.room is None:
-                # The only thing allowed before joining.
-                room, name = str(msg.get("room", "")), str(msg.get("name", ""))
-                if kind != "join" or not CODE_RE.match(room) or not CODE_RE.match(name):
+                # Peeks, pings and then one join: nothing else before joining.
+                room, name, team = str(msg.get("room", "")), str(msg.get("name", "")), str(msg.get("team", ""))
+                if kind != "join" or not CODE_RE.match(room) or not CODE_RE.match(name) or team not in TEAMS:
                     conn.send({"t": "error", "msg": "bad join"})
                     raise Closed()
                 if msg.get("v") != PROTOCOL:
                     conn.send({"t": "error", "msg": "update the game"})
                     raise Closed()
-                error = _join(conn, room, name)
+                error = _join(conn, room, name, team, bool(msg.get("bot", False)))
                 if error:
                     conn.send({"t": "error", "msg": error})
                     raise Closed()
-                print(f"relay: {name} joined {room} as slot {conn.slot} from {ip} ({stats()})", flush=True)
+                print(f"relay: {name} joined {room} ({team}) as #{conn.id} from {ip} ({stats()})", flush=True)
             else:
-                peer = _peer(conn)
-                if peer:
-                    peer.send_frame(0x1, payload)  # unchanged
+                msg["from"] = conn.id
+                out = json.dumps(msg, separators=(",", ":")).encode("utf-8")
+                for p in _others(conn):
+                    p.send_frame(0x1, out)
     except (Closed, OSError):
         pass
     finally:

@@ -11,36 +11,40 @@ class FJsonObject;
 class UMatchSubsystem;
 class USoundBase;
 enum class EMatchStatus : uint8;
+enum class EMatchTeam : uint8;
 
 /** What changed, for the menus (AGameFlowManager). */
 enum class EVersusEvent : uint8
 {
-	Status,       // connection / pairing / rematch requests changed
-	Score,        // a kill happened (or hit counts changed)
+	Status,       // connection / players / rematch requests / round waiting changed
+	Score,        // a kill happened
 	Died,         // we were killed
 	Respawned,    // we're back
-	RoundStarted, // fresh round: scores 0, full health, at our start
+	RoundStarted, // fresh round: scores 0, full health, at our team's start
 	RoundOver,
 };
 
 DECLARE_MULTICAST_DELEGATE_OneParam(FOnVersusEvent, EVersusEvent);
 
 /**
- * One versus match on this headset (spawned by AGameFlowManager): joins a room through UMatchSubsystem, shows the
- * other player as an ARemotePlayer and runs the round rules.
+ * One Red vs Blue versus match on this headset (spawned by AGameFlowManager): joins a room on a team through
+ * UMatchSubsystem, shows every other player as an ARemotePlayer in team colours, and runs the round rules.
  *
- * Authority is split the simple way: the SHOOTER decides whether a shot hit (what you saw is what counts) and sends
- * the damage; the VICTIM owns its own health, decides when it dies and tells the other side, then respawns itself.
- * Both sides count kills from the same messages, so the scores agree. Rounds start when both players are in the room
- * (and again on a rematch both have asked for) and end at KillsToWin kills or after RoundTime.
+ * Authority, kept simple:
+ *  - the SHOOTER decides whether a shot hit (what you saw counts) and sends the damage to its target;
+ *  - the VICTIM owns its health, ignores teammates' hits, decides when it dies (naming the killer) and respawns;
+ *  - every client counts team kills from the same "died" messages, so scores agree;
+ *  - the HOST - the human who has been in the room longest - starts rounds (when both teams have someone, and for a
+ *    rematch once everyone has asked), catches late joiners up, and confirms the end of a round.
  *
- * Messages (relayed by the server unchanged):
+ * Messages (relayed with "from": sender id):
  *   pose     {tm: sender seconds, p: [x,y,z] head, r: [pitch,yaw,roll]}   PoseRate per second
- *   shot     {a: [x,y,z] muzzle, b: [x,y,z] end}                           tracer for the other side
- *   hit      {d: damage, h: 1 if headshot}                                 shooter -> victim
- *   died     {}                                                            victim -> shooter (a kill for them)
- *   spawn    {}                                                            victim respawned (snap, don't slide)
+ *   shot     {a: [x,y,z] muzzle, b: [x,y,z] end}                           tracer for the others
+ *   hit      {to: id, d: damage, h: 1 if headshot}                         shooter -> victim
+ *   died     {by: killer id}                                               a kill for the other team
+ *   spawn    {}                                                            respawned (snap, don't slide)
  *   rematch  {}                                                            wants another round
+ *   round    {s: start|sync|over|wait, time: seconds left, red, blue, to}  host -> everyone (sync: to a newcomer)
  */
 UCLASS()
 class CYCLOPS_API AVersusMatch : public AActor
@@ -50,27 +54,33 @@ class CYCLOPS_API AVersusMatch : public AActor
 public:
 	AVersusMatch();
 
-	/** Connects and joins Room as Name. Spawner places the player and carries the HUD text. */
-	void Begin(const FString& Room, const FString& Name, AEnemySpawner* InSpawner);
+	/** Connects and joins Room as Name on Team. Spawner places the player and carries the HUD text. */
+	void Begin(const FString& Room, const FString& Name, EMatchTeam InTeam, AEnemySpawner* InSpawner);
 
-	/** Ask for another round after one has ended; starts once the other player asks too. */
+	/** Ask for another round after one has ended; the host starts it once everyone has asked. */
 	void RequestRematch();
 
 	EMatchStatus GetStatus() const;
-	bool IsPaired() const;
-	int32 GetSlot() const;
-	FString GetPeerName() const;
-	/** Connection line for the menu: connecting / waiting / vs XYZ (ping) / error. */
-	FString DescribeStatus() const;
-	/** "YOU 2 : 1 BOT" */
-	FString GetScoreLine() const;
-	/** "YOU WIN" / "YOU LOSE" / "DRAW" for a finished round. */
-	FString GetResultTitle() const;
-
+	bool IsInRoom() const;
+	EMatchTeam GetTeam() const;
+	/** 0 = Red, 1 = Blue (start positions, scores). */
+	int32 GetTeamIndex() const;
+	bool IsRoundActive() const { return bRoundActive; }
 	bool IsRoundOver() const { return bRoundOver; }
 	bool IsDead() const { return bDead; }
 	bool WantsRematch() const { return bWantRematch; }
-	bool PeerWantsRematch() const { return bPeerWantsRematch; }
+	/** Players (including us) who haven't asked for a rematch yet. */
+	int32 GetRematchWaitingCount() const;
+
+	/** Connection / players line for the menu. */
+	FString DescribeStatus() const;
+	/** "RED 3 : 2 BLUE" */
+	FString GetScoreLine() const;
+	/** "RED WINS" / "BLUE WINS" / "DRAW" */
+	FString GetResultTitle() const;
+	/** "YOU WIN" / "YOU LOSE" / "DRAW" + the score. */
+	FString GetResultSubtitle() const;
+	FString GetKillerName() const;
 
 	FOnVersusEvent OnEvent;
 
@@ -93,11 +103,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Versus|Rules", meta = (ClampMin = "0", Units = "s"))
 	float SpawnProtection = 1.5f;
 
+	/** Team kills to win a round. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Versus|Rules", meta = (ClampMin = "1"))
-	int32 KillsToWin = 5;
+	int32 KillsToWin = 10;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Versus|Rules", meta = (ClampMin = "10", Units = "s"))
-	float RoundTime = 180.f;
+	float RoundTime = 300.f;
 
 	/** Health at or below this reads red on the HUD. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Versus|Rules", meta = (ClampMin = "0"))
@@ -111,15 +122,15 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Versus")
 	TSubclassOf<ARemotePlayer> RemotePlayerClass;
 
-	/** Played when the other player hits us. */
+	/** Played when someone hits us. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Versus")
 	TObjectPtr<USoundBase> HitTakenSound;
 
-	/** Played when we hit them (confirmation). */
+	/** Played when we hit someone (confirmation). */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Versus")
 	TObjectPtr<USoundBase> HitLandedSound;
 
-	/** Played when we kill them. */
+	/** Played when we kill someone. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Versus")
 	TObjectPtr<USoundBase> KillSound;
 
@@ -131,45 +142,55 @@ private:
 	UMatchSubsystem* GetMatch() const;
 	void Send(const TCHAR* Type, const TSharedRef<FJsonObject>& Message) const;
 	void SendSimple(const TCHAR* Type) const;
+	void SendRound(const TCHAR* Stage, int32 To = -1) const;
 	void HandleStatusChanged();
-	void HandleMessage(const FString& Type, const TSharedRef<FJsonObject>& Message);
+	void HandlePlayerChanged(int32 Id, bool bJoined);
+	void HandleMessage(const FString& Type, int32 From, const TSharedRef<FJsonObject>& Message);
 	void HandleLocalShot(const FVector& Muzzle, const FVector& End);
-	void HandleRemoteShotByUs(float Damage, bool bHeadshot);
-	void TakeHit(float Damage, bool bHeadshot);
+	void HandleAvatarShot(float GunDamage, bool bHeadshot, int32 TargetId);
+	void SyncAvatars();
+	ARemotePlayer* FindAvatar(int32 Id) const;
+	bool IsEnemy(int32 Id) const;
+	/** The human who has been in the room longest (lowest id) runs the rounds. */
+	bool IsHost() const;
+	/** Both teams have at least one player (us included). */
+	bool BothTeamsPresent() const;
+	void UpdateHost();
+	void TakeHit(float Damage, bool bHeadshot, int32 From);
 	void Die();
 	void Respawn();
-	void StartRound();
+	void StartRound(float TimeLeft);
 	void EndRound();
+	void AddKillAgainst(EMatchTeam VictimTeam);
 	void CheckForWinner();
 	void SendPose();
 	void UpdateHud();
-	void EnsureRemotePlayer();
 	void BindGun();
 	void SetGunEnabled(bool bEnabled);
-	FVector GetOpponentLocation() const;
+	TArray<FVector> GetEnemyLocations() const;
 	double Now() const;
 
 	UPROPERTY(Transient)
-	TObjectPtr<ARemotePlayer> Remote;
+	TMap<int32, TObjectPtr<ARemotePlayer>> Avatars;
 
 	TWeakObjectPtr<AEnemySpawner> Spawner;
 	TWeakObjectPtr<AHandGun> BoundGun;
 	FDelegateHandle StatusHandle;
 	FDelegateHandle MessageHandle;
+	FDelegateHandle PlayerHandle;
 	FDelegateHandle GunShotHandle;
 	double LastPoseTime = 0.0;
 
 	// Round state.
 	float Health = 0.f;
-	int32 MyKills = 0;
-	int32 TheirKills = 0;
+	int32 TeamKills[2] = { 0, 0 };   // Red, Blue
 	double RoundEndTime = 0.0;
 	double DeathTime = 0.0;
 	double SpawnTime = 0.0;
-	bool bRoundActive = false;  // a round has started (and the other player is here)
+	int32 KillerId = -1;
+	TSet<int32> RematchRequests;     // player ids (ours included) that asked for the next round
+	bool bRoundActive = false;
 	bool bRoundOver = false;
 	bool bDead = false;
 	bool bWantRematch = false;
-	bool bPeerWantsRematch = false;
-	bool bWasPaired = false;
 };

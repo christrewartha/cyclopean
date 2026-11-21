@@ -118,8 +118,8 @@ public:
 	 */
 	virtual void BeginFreeRoam(int32 Slot) {}
 	virtual void EndFreeRoam() {}
-	/** Versus: move the player to a start position away from AvoidLocation (the opponent) after dying. */
-	virtual void RespawnFreeRoam(int32 Slot, const FVector& AvoidLocation) {}
+	/** Versus: respawn out of sight of the enemies (their head positions; empty = at the start for Slot = team). */
+	virtual void RespawnFreeRoam(int32 Slot, const TArray<FVector>& Enemies) {}
 
 	// ---- Rules ----
 

@@ -35,6 +35,7 @@ enum class EGameFlowState : uint8
 	Paused,
 	GameOver,
 	Versus,      // online match (AVersusMatch); menu shows its status / pause
+	Exploring,   // walking around a level with no enemies (the menu, when open, is the explore pause)
 };
 
 UENUM()
@@ -47,20 +48,55 @@ enum class EMenuButton : uint8
 	MainMenu,
 	PlayAgain,
 	EditName,
-	LetterUp,     // Param = letter index
-	LetterDown,
+	Letter,       // initials / room code letter; Param = letter index (stick up/down changes it)
 	NameDone,
-	SwitchLevel,  // travel to OtherLevel and start straight away
-	ToggleWeapon, // optic blast <-> hand gun (levels whose spawner allows the gun)
-	Versus,       // pick a room code, then join an online match
+	ToggleWeapon, // optic blast <-> hand gun
 	LeaveVersus,
 	Rematch,
+	Solo,         // main menu -> solo level list
+	VersusMenu,   // main menu -> versus level list
+	Options,
+	Back,
+	StartLevel,   // Param = index into the level table (solo)
+	VersusLevel,  // Param = index into the level table (versus: then room code)
+	ExploreMenu,  // main menu -> explore level list
+	ExploreLevel, // Param = index into the level table (explore: walk around, no enemies)
+	JoinRed,
+	JoinBlue,
+};
+
+/** How a level picked from the menu is entered. */
+enum class ELevelEntry : uint8
+{
+	Solo,
+	Versus,
+	Explore,
+};
+
+/** Which menu page is up. */
+enum class EMenuScreen : uint8
+{
+	None,
+	Main,
+	SoloLevels,
+	VersusLevels,
+	ExploreLevels,
+	Options,
+	Name,        // initials editor
+	RoomCode,
+	Teams,       // pick Red or Blue for the room
+	Pause,
+	GameOver,
+	Versus,      // a versus panel (see EVersusPanel)
 };
 
 /**
- * Start screen + pause menu for VR, operated with the optic blast: keep the beam on a button for
- * ChargeRequired damage to press it. The menu is this actor; it repositions itself in front of the
- * player's view whenever it opens.
+ * Main menu, pause and game-over screens for VR, operated with the controller: either stick moves the highlight,
+ * A / X selects, B / Y goes back (IMC_MenuNav, only active while a menu is open). The menu is this actor; it
+ * repositions itself in front of the player's view whenever it opens.
+ *
+ * Main menu: SOLO (level list) / VERSUS (level list -> room code -> team) / EXPLORE (level list: walk around with
+ * no enemies) / OPTIONS (weapon, name).
  *
  * Pause is a soft pause: the spawner stops and enemies freeze, but the engine keeps running so the
  * HMD, hands and beam still work (a real game pause would freeze the player's hands).
@@ -86,9 +122,13 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Game Flow")
 	AHandGun* GetGun() const { return Gun; }
 
-	/** Joins an online match in Room (3 x A-Z/0-9): gun only, no enemies. Where the spawner allows versus. */
+	/** Joins an online match in Room (3 x A-Z/0-9) on Red or Blue: gun only, no enemies. Where the spawner allows it. */
 	UFUNCTION(BlueprintCallable, Category = "Game Flow")
-	void StartVersus(const FString& Room);
+	void StartVersus(const FString& Room, bool bBlueTeam);
+
+	/** The team picker for Room: shows who's on Red and Blue (refreshed every couple of seconds). */
+	UFUNCTION(BlueprintCallable, Category = "Game Flow")
+	void ShowTeamPicker(const FString& Room);
 
 	/** Leaves the match and returns to the title. */
 	UFUNCTION(BlueprintCallable, Category = "Game Flow")
@@ -109,19 +149,17 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Game Flow")
 	EGameFlowState GetFlowState() const { return State; }
 
-	virtual float TakeDamage(float DamageAmount, const FDamageEvent& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
+	/**
+	 * Every menu level. Not used at runtime (the menu opens levels by path): it's a reference so that cooking any level
+	 * pulls in the others - Quick Launch cooks only the map open in the editor plus what it references, and the rest
+	 * then fall back to L_Arena on the Quest. Set on the placed menu in every level (Saved/ClaudeTools/set_cook_levels.py).
+	 */
+	UPROPERTY(EditAnywhere, Category = "Game Flow|Levels")
+	TArray<TSoftObjectPtr<UWorld>> LevelsToCook;
 
 	/** The spawner in this level that this manager drives. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Game Flow")
 	TObjectPtr<AEnemySpawner> Spawner;
-
-	/** The level offered on the title screen's switch button (e.g. Streets from the Arena). */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Game Flow|Levels")
-	TSoftObjectPtr<UWorld> OtherLevel;
-
-	/** Label for that button. */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Game Flow|Levels")
-	FString OtherLevelLabel;
 
 	/** Spawned into the player's hand when the gun is selected. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Game Flow|Weapons")
@@ -131,13 +169,34 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Game Flow|Input")
 	TObjectPtr<UInputAction> PauseAction;
 
-	/** Beam damage needed to press a button (beam does 100/s by default, so 30 = ~0.3 s). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game Flow|Menu", meta = (ClampMin = "1"))
-	float ChargeRequired = 30.f;
+	/** Menu controls, added only while a menu is open (must also be a Default Mapping Context for OpenXR). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Game Flow|Input")
+	TObjectPtr<class UInputMappingContext> MenuContext;
 
-	/** Charge lost per second when the beam isn't on a button. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game Flow|Menu", meta = (ClampMin = "0"))
-	float ChargeDecayPerSecond = 60.f;
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Game Flow|Input")
+	TObjectPtr<UInputAction> MenuNavAction;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Game Flow|Input")
+	TObjectPtr<UInputAction> MenuSelectAction;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Game Flow|Input")
+	TObjectPtr<UInputAction> MenuBackAction;
+
+	/** Moves the highlight one button in Direction (menu space: X = player's right, Y = up). For tests / desktop. */
+	UFUNCTION(BlueprintCallable, Category = "Game Flow")
+	void MenuMove(FVector2D Direction);
+
+	/** Presses the highlighted button (A). */
+	UFUNCTION(BlueprintCallable, Category = "Game Flow")
+	void MenuSelect();
+
+	/** Back (B). */
+	UFUNCTION(BlueprintCallable, Category = "Game Flow")
+	void MenuBack();
+
+	/** Label of the highlighted button (tests). */
+	UFUNCTION(BlueprintPure, Category = "Game Flow")
+	FString GetFocusedLabel() const;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game Flow|Menu", meta = (Units = "cm"))
 	float MenuDistance = 260.f;
@@ -199,15 +258,39 @@ protected:
 private:
 	struct FButtonSlot
 	{
-		UStaticMeshComponent* Panel = nullptr;   // invisible hit volume
+		UStaticMeshComponent* Panel = nullptr;   // sizing/placement anchor (no collision: menus aren't shot any more)
 		UStaticMeshComponent* Visual = nullptr;  // rounded pill
 		UTextRenderComponent* Label = nullptr;
 		EMenuButton Action = EMenuButton::None;
 		int32 Param = 0;
+		FVector2D Position = FVector2D::ZeroVector; // menu plane (Y = player's left, Z up)
 		FVector2D Size = FVector2D::ZeroVector;  // cm, horizontal x vertical
-		float Charge = 0.f;
-		float LastHitTime = -1.f;
+		float Highlight = 0.f;                   // eases towards 1 while focused
 	};
+
+	// Controller navigation.
+	void SetMenuInputActive(bool bActive);
+	void HandleMenuSelectInput(const FInputActionValue& Value);
+	void HandleMenuBackInput(const FInputActionValue& Value);
+	void UpdateMenuNavigation(float DeltaSeconds);
+	/** Focus the first used button (or keep the current one if still valid). */
+	void ResetFocus(int32 Preferred = 0);
+	void StepLetter(int32 LetterIndex, int32 Step);
+	// Menu pages.
+	void ShowSoloLevels();
+	void ShowVersusLevels();
+	void ShowExploreLevels();
+	void ShowOptions();
+	void RefreshTeamPicker();
+	void LeaveTeamPicker();
+	/** Travels to (or starts in) a level from the level table: a solo run, the room code editor (versus) or explore. */
+	void GoToLevel(int32 LevelIndex, ELevelEntry Entry);
+
+	/** Explore: free walking from the level's start, no enemies or score; the pause button opens RESUME / MAIN MENU. */
+	void StartExplore();
+	void PauseExplore();
+	void ResumeExplore();
+	void EndExplore();
 
 	void HandlePauseInput(const FInputActionValue& Value);
 	/** Position is (Y, Z) on the menu plane; +Y is the player's left. */
@@ -248,7 +331,6 @@ private:
 	void SetBeamsPaused(bool bPaused, bool bRefill) const;
 	void ApplyMeshesAndMaterials();
 	void AnimateGraphic(float Time);
-	FButtonSlot* FindSlot(const UPrimitiveComponent* Component);
 
 	UPROPERTY(VisibleAnywhere, Category = "Game Flow")
 	TObjectPtr<USceneComponent> MenuRoot;
@@ -332,6 +414,14 @@ private:
 	bool bUsingGun = false;
 	bool bMenuVisible = false;
 	float MenuOpenTime = 0.f;
+	EMenuScreen Screen = EMenuScreen::None;
+	int32 FocusIndex = 0;
+	bool bNavLatched = false;     // stick pushed: wait for it to centre (or the repeat delay) before moving again
+	float NavRepeatTime = 0.f;
+	bool bMenuInputActive = false;
+	FString PickerRoom;            // team picker: the room being peeked at
+	float PickerPeekTimer = 0.f;
+	FDelegateHandle PickerHandle;
 
 	// Last finished run.
 	int32 LastScore = 0;

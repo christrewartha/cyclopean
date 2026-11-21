@@ -104,6 +104,10 @@ void AStreetSpawner::GatherMarkers()
 	for (TActorIterator<AActor> It(GetWorld()); It; ++It)
 	{
 		AActor* Actor = *It;
+		if (Actor->ActorHasTag(SoloOnlyTag))
+		{
+			SoloOnlyActors.Add(Actor);
+		}
 		if (Actor->ActorHasTag(RoutePointTag))
 		{
 			RouteActors.Add(Actor);
@@ -347,9 +351,21 @@ void AStreetSpawner::PlacePlayerAt(const FVector& Location, float Yaw)
 	Pawn->SetActorLocationAndRotation(PawnLocation, Pawn->GetActorRotation() + Turn);
 }
 
+void AStreetSpawner::SetSoloOnlyVisible(bool bVisible)
+{
+	for (const TWeakObjectPtr<AActor>& Actor : SoloOnlyActors)
+	{
+		if (Actor.IsValid())
+		{
+			Actor->SetActorHiddenInGame(!bVisible);
+		}
+	}
+}
+
 void AStreetSpawner::BeginFreeRoam(int32 Slot)
 {
 	bFreeRoam = true;
+	SetSoloOnlyVisible(false);
 	EnsureLocomotion();
 	// Slot 0 at the route start facing down the street; slot 1 further down, facing back.
 	const FVector Forward = FRotator(0.f, GetActorRotation().Yaw, 0.f).Vector();
@@ -364,14 +380,14 @@ void AStreetSpawner::BeginFreeRoam(int32 Slot)
 	UpdateLocomotion();
 }
 
-void AStreetSpawner::RespawnFreeRoam(int32 Slot, const FVector& AvoidLocation)
+void AStreetSpawner::RespawnFreeRoam(int32 Slot, const TArray<FVector>& Enemies)
 {
 	const FVector Forward = FRotator(0.f, GetActorRotation().Yaw, 0.f).Vector();
 	const FVector Starts[2] = { GetActorLocation(), GetActorLocation() + Forward * VersusStartSeparation };
 	const int32 OwnStart = FMath::Clamp(Slot, 0, 1);
 
-	// No opponent to hide from (round start / they're dead): our own start, facing down the street to the other one.
-	if (AvoidLocation.X > 1.0e6)
+	// Nobody to hide from (round start / all dead): our team's start, facing down the street to the other one.
+	if (Enemies.IsEmpty())
 	{
 		PlacePlayerAt(Starts[OwnStart], GetActorRotation().Yaw + (OwnStart == 1 ? 180.f : 0.f));
 		return;
@@ -389,25 +405,43 @@ void AStreetSpawner::RespawnFreeRoam(int32 Slot, const FVector& AvoidLocation)
 	{
 		Points.Add(Point.Location);
 	}
-	// Can the opponent see a head standing there? Only level geometry (buildings, cars) hides you.
+	// Can any enemy see a head standing there? Only level geometry (buildings, cars) hides you. Distance = to the
+	// nearest enemy.
 	constexpr double EyeHeight = 160.0;
 	const FCollisionQueryParams Params(SCENE_QUERY_STAT(VersusRespawn), /*bTraceComplex*/ false);
 	for (const FVector& Point : Points)
 	{
-		FHitResult Hit;
-		const bool bOutOfSight = GetWorld()->LineTraceSingleByObjectType(Hit, AvoidLocation, Point + FVector(0.0, 0.0, EyeHeight),
-			FCollisionObjectQueryParams(ECC_WorldStatic), Params);
-		Candidates.Add({ Point, static_cast<float>(FVector::Dist2D(Point, AvoidLocation)), bOutOfSight });
+		bool bOutOfSight = true;
+		float Nearest = TNumericLimits<float>::Max();
+		for (const FVector& Enemy : Enemies)
+		{
+			FHitResult Hit;
+			bOutOfSight &= GetWorld()->LineTraceSingleByObjectType(Hit, Enemy, Point + FVector(0.0, 0.0, EyeHeight),
+				FCollisionObjectQueryParams(ECC_WorldStatic), Params);
+			Nearest = FMath::Min(Nearest, static_cast<float>(FVector::Dist2D(Point, Enemy)));
+		}
+		Candidates.Add({ Point, Nearest, bOutOfSight });
 	}
 
-	// Best: hidden and in the distance band (random among them, so respawns aren't predictable). Then hidden and far
+	// Best: hidden, in the distance band and on our team's half (nearer our start than theirs - never inside their
+	// base), random among them so respawns aren't predictable. Then the same on either half, then hidden and far
 	// enough (nearest first), then anything far enough, then simply the farthest.
+	const FVector& OwnStartLocation = Starts[OwnStart];
+	const FVector& TheirStartLocation = Starts[1 - OwnStart];
 	TArray<const FCandidate*> Tier;
-	for (const FCandidate& Candidate : Candidates)
+	for (const bool bOwnHalfOnly : { true, false })
 	{
-		if (Candidate.bHidden && Candidate.Distance >= MinRespawnDistance && Candidate.Distance <= MaxRespawnDistance)
+		for (const FCandidate& Candidate : Candidates)
 		{
-			Tier.Add(&Candidate);
+			const bool bOwnHalf = FVector::DistSquared2D(Candidate.Location, OwnStartLocation) <= FVector::DistSquared2D(Candidate.Location, TheirStartLocation);
+			if (Candidate.bHidden && Candidate.Distance >= MinRespawnDistance && Candidate.Distance <= MaxRespawnDistance && (bOwnHalf || !bOwnHalfOnly))
+			{
+				Tier.Add(&Candidate);
+			}
+		}
+		if (Tier.Num())
+		{
+			break;
 		}
 	}
 	const FCandidate* Chosen = Tier.Num() ? Tier[FMath::RandRange(0, Tier.Num() - 1)] : nullptr;
@@ -440,9 +474,14 @@ void AStreetSpawner::RespawnFreeRoam(int32 Slot, const FVector& AvoidLocation)
 		}
 	}
 
-	// Facing roughly towards the opponent, so you know which way the fight is.
-	const float Yaw = (AvoidLocation - Chosen->Location).Rotation().Yaw;
-	UE_LOG(LogStreetSpawner, Log, TEXT("Versus respawn at (%.0f, %.0f): %.0f m from the opponent, %s (%d hidden in range of %d points)"),
+	// Facing roughly towards the nearest enemy, so you know which way the fight is.
+	FVector NearestEnemy = Enemies[0];
+	for (const FVector& Enemy : Enemies)
+	{
+		NearestEnemy = FVector::DistSquared2D(Enemy, Chosen->Location) < FVector::DistSquared2D(NearestEnemy, Chosen->Location) ? Enemy : NearestEnemy;
+	}
+	const float Yaw = (NearestEnemy - Chosen->Location).Rotation().Yaw;
+	UE_LOG(LogStreetSpawner, Log, TEXT("Versus respawn at (%.0f, %.0f): %.0f m from the nearest enemy, %s (%d hidden in range of %d points)"),
 		Chosen->Location.X, Chosen->Location.Y, Chosen->Distance / 100.f, Chosen->bHidden ? TEXT("hidden") : TEXT("IN VIEW"),
 		Tier.Num(), Candidates.Num());
 	PlacePlayerAt(Chosen->Location, Yaw);
@@ -451,6 +490,7 @@ void AStreetSpawner::RespawnFreeRoam(int32 Slot, const FVector& AvoidLocation)
 void AStreetSpawner::EndFreeRoam()
 {
 	bFreeRoam = false;
+	SetSoloOnlyVisible(true);
 	UpdateLocomotion();
 }
 

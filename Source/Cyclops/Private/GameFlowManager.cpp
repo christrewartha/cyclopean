@@ -15,6 +15,10 @@
 #include "EngineUtils.h"
 #include "OpticBlastComponent.h"
 #include "EnhancedInputComponent.h"
+#include "EnhancedInputSubsystems.h"
+#include "EnhancedPlayerInput.h"
+#include "Engine/LocalPlayer.h"
+#include "InputMappingContext.h"
 #include "GameFramework/PlayerController.h"
 #include "InputAction.h"
 #include "Kismet/GameplayStatics.h"
@@ -36,21 +40,52 @@ namespace
 	const FVector2D RowLeft(72.f, ButtonZ);
 	const FVector2D RowRight(-72.f, ButtonZ);
 
-	// Small weapon toggle under the centre of the title row.
-	const FVector2D WeaponTogglePosition(0.f, -33.f);
-	const FVector2D WeaponToggleSize(52.f, 11.f);
+	// Menu pages are a column of buttons (navigated with the stick).
+	const FVector2D ColumnButtonSize(84.f, 15.f);
+	constexpr float ColumnTopZ = 8.f;
+	constexpr float ColumnStep = 19.f;
+	FVector2D Column(int32 Row) { return FVector2D(0.f, ColumnTopZ - ColumnStep * Row); }
+	// Team picker: two columns (Red on the player's left), Back underneath.
+	const FVector2D TeamButtonSize(70.f, 15.f);
+	const FVector2D RedPosition(42.f, -6.f);
+	const FVector2D BluePosition(-42.f, -6.f);
+
+	// Navigation: stick past NavPress moves the highlight; it must drop under NavRelease (or wait for the repeat).
+	constexpr float NavPress = 0.6f;
+	constexpr float NavRelease = 0.3f;
+	constexpr float NavFirstRepeat = 0.45f;
+	constexpr float NavRepeat = 0.2f;
+
+	/** Levels offered by the menu. The Arena is solo only (you stand still, so nothing to explore). */
+	struct FMenuLevel
+	{
+		const TCHAR* Label;
+		const TCHAR* Path;     // package path
+		const TCHAR* MapName;  // to recognise the current level (PIE prefixes the package name)
+		bool bSolo;
+		bool bVersus;
+		bool bExplore;
+	};
+	const FMenuLevel MenuLevels[] = {
+		{ TEXT("ARENA"), TEXT("/Game/Cyclops/Maps/L_Arena"), TEXT("L_Arena"), true, false, false },
+		{ TEXT("STREETS"), TEXT("/Game/Cyclops/Maps/L_Streets"), TEXT("L_Streets"), true, true, true },
+		{ TEXT("KASBAH"), TEXT("/Game/Cyclops/Maps/L_Kasbah"), TEXT("L_Kasbah"), true, true, true },
+	};
+
+	/** URL option: arrived from another level's VERSUS menu, open the room code editor straight away. */
+	const TCHAR* VersusOption = TEXT("versus");
+	/** URL option: arrived from another level's EXPLORE menu, start exploring straight away. */
+	const TCHAR* ExploreOption = TEXT("explore");
 
 	// Background panel.
-	const FVector PanelCentre(-3.f, 0.f, 20.f);
-	const FVector2D PanelSize(215.f, 122.f);
+	const FVector PanelCentre(-3.f, 0.f, 11.f);
+	const FVector2D PanelSize(215.f, 140.f); // top edge at z 81; tall enough for a column of four buttons
 
-	// Initials editor: three letters with + above and - below, OK underneath.
+	// Initials / room code editor: three letter buttons (stick up/down changes the highlighted one), OK underneath.
 	const float LetterSpacing = 34.f;
 	const float LetterZ = 12.f;
-	const FVector2D LetterButtonSize(24.f, 13.f);
-	const float LetterUpZ = 34.f;
-	const float LetterDownZ = -10.f;
-	const FVector2D OkPosition(0.f, -29.f);
+	const FVector2D LetterButtonSize(28.f, 26.f);
+	const FVector2D OkPosition(0.f, -26.f);
 	const FVector2D OkSize(50.f, 15.f);
 	const TCHAR* InitialsCharset = TEXT("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
 
@@ -66,8 +101,9 @@ namespace
 	constexpr float MenuClearance = 40.f;  // free space wanted beyond the menu
 	constexpr float MenuSightRadius = 15.f;
 	constexpr float MinMenuDistance = 120.f;
+	constexpr float MinAheadMenuDistance = 170.f; // straight ahead but closer beats turning the menu off to the side
 
-	/** URL option set when arriving via the title's level switch: skip the title and start. */
+	/** URL option set when arriving via a level choice: skip the menu and start. */
 	const TCHAR* StartOption = TEXT("start");
 
 	// Title graphic: bat floats above the panel, zapped by a beam from the upper left.
@@ -143,6 +179,10 @@ AGameFlowManager::AGameFlowManager()
 {
 	PrimaryActorTick.bCanEverTick = true;
 	GunClass = AHandGun::StaticClass();
+	MenuContext = FindAsset<UInputMappingContext>(TEXT("/Game/Cyclops/Input/IMC_MenuNav.IMC_MenuNav"));
+	MenuNavAction = FindAsset<UInputAction>(TEXT("/Game/Cyclops/Input/IA_MenuNav.IA_MenuNav"));
+	MenuSelectAction = FindAsset<UInputAction>(TEXT("/Game/Cyclops/Input/IA_MenuSelect.IA_MenuSelect"));
+	MenuBackAction = FindAsset<UInputAction>(TEXT("/Game/Cyclops/Input/IA_MenuBack.IA_MenuBack"));
 
 	MenuRoot = CreateDefaultSubobject<USceneComponent>(TEXT("MenuRoot"));
 	RootComponent = MenuRoot;
@@ -352,12 +392,23 @@ void AGameFlowManager::BeginPlay()
 		Slots[i].Visual = ButtonVisuals[i];
 	}
 
-	if (APlayerController* PC = GetWorld()->GetFirstPlayerController(); PC && PauseAction)
+	if (APlayerController* PC = GetWorld()->GetFirstPlayerController())
 	{
 		EnableInput(PC);
 		if (UEnhancedInputComponent* Input = Cast<UEnhancedInputComponent>(InputComponent))
 		{
-			Input->BindAction(PauseAction, ETriggerEvent::Triggered, this, &AGameFlowManager::HandlePauseInput);
+			if (PauseAction)
+			{
+				Input->BindAction(PauseAction, ETriggerEvent::Triggered, this, &AGameFlowManager::HandlePauseInput);
+			}
+			if (MenuSelectAction)
+			{
+				Input->BindAction(MenuSelectAction, ETriggerEvent::Started, this, &AGameFlowManager::HandleMenuSelectInput);
+			}
+			if (MenuBackAction)
+			{
+				Input->BindAction(MenuBackAction, ETriggerEvent::Started, this, &AGameFlowManager::HandleMenuBackInput);
+			}
 		}
 	}
 
@@ -372,18 +423,32 @@ void AGameFlowManager::BeginPlay()
 	SetLeaderboardVisible(false);
 	HideMenu();
 	// Give the HMD a moment to report a real pose so the title appears in front of the player.
-	// Arriving from the other level's title (level switch): go straight into a run.
+	// Arriving from another level's menu: go straight into a run (solo) or to the room code editor (versus).
 	FTimerHandle Handle;
 	const bool bStartImmediately = GetWorld()->URL.HasOption(StartOption);
-	GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(this, [this, bStartImmediately]()
+	const bool bOpenVersus = GetWorld()->URL.HasOption(VersusOption) && Spawner && Spawner->bAllowVersus;
+	const bool bExplore = GetWorld()->URL.HasOption(ExploreOption) && Spawner && Spawner->bAllowVersus; // needs free roam
+	GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(this, [this, bStartImmediately, bOpenVersus, bExplore]()
 	{
-		bStartImmediately ? StartGame() : ShowTitle();
+		if (bOpenVersus)
+		{
+			ShowTitle();
+			ShowRoomEditor();
+		}
+		else if (bExplore)
+		{
+			StartExplore();
+		}
+		else
+		{
+			bStartImmediately ? StartGame() : ShowTitle();
+		}
 	}), 0.5f, false);
 }
 
 bool AGameFlowManager::IsGunAllowed() const
 {
-	return Spawner && Spawner->bAllowGun && GunClass;
+	return Spawner && GunClass; // a global option now (OPTIONS > WEAPON); every level supports it
 }
 
 void AGameFlowManager::SetUseGun(bool bUseGun)
@@ -421,7 +486,7 @@ void AGameFlowManager::ApplyWeapon(bool bUseGun)
 			Gun = GetWorld()->SpawnActor<AHandGun>(GunClass, GetActorTransform(), Params); // attaches itself to the view
 			if (Gun)
 			{
-				Gun->SetFreeFire(bMenuVisible); // spawned with a menu already open
+				Gun->SetMenuOpen(bMenuVisible); // spawned with a menu already open
 			}
 		};
 		// Actors spawned during the level's initial BeginPlay pass can miss their own BeginPlay: wait a tick.
@@ -449,14 +514,74 @@ void AGameFlowManager::ShowRoomEditor()
 	// Same three letters as the initials editor, but they spell the room both players join.
 	ShowInitialsEditor(/*bReposition*/ false);
 	bEditingRoom = true;
+	Screen = EMenuScreen::RoomCode;
 	const UCyclopsSaveGame* Save = UCyclopsSaveGame::LoadOrCreate();
 	EditInitials = Save->LastRoom.Len() == 3 ? Save->LastRoom : FString(TEXT("AAA"));
 	RefreshInitialsLetters();
 	TitleText->SetText(FText::FromString(TEXT("ROOM CODE")));
+	SubtitleText->SetText(FText::FromString(TEXT("Both players pick the same code")));
 }
 
-void AGameFlowManager::StartVersus(const FString& Room)
+void AGameFlowManager::ShowTeamPicker(const FString& Room)
 {
+	UMatchSubsystem* Match = GetGameInstance() ? GetGameInstance()->GetSubsystem<UMatchSubsystem>() : nullptr;
+	if (!Match)
+	{
+		return;
+	}
+	PickerRoom = Room.ToUpper();
+	if (!PickerHandle.IsValid())
+	{
+		PickerHandle = Match->OnRoomInfo.AddWeakLambda(this, [this]() { RefreshTeamPicker(); });
+	}
+	Match->Peek(PickerRoom);
+	PickerPeekTimer = 2.f;
+
+	ClearButtons();
+	ConfigureButton(0, EMenuButton::JoinRed, TEXT("JOIN RED"), RedPosition, TeamButtonSize);
+	ConfigureButton(1, EMenuButton::JoinBlue, TEXT("JOIN BLUE"), BluePosition, TeamButtonSize);
+	ConfigureButton(2, EMenuButton::Back, TEXT("BACK"), Column(2), ColumnButtonSize);
+	SetInitialsVisible(false);
+	SetLeaderboardVisible(false);
+	Screen = EMenuScreen::Teams;
+	ShowMenu(FString::Printf(TEXT("ROOM %s"), *PickerRoom), TEXT("Looking up the room..."), /*bReposition*/ false);
+}
+
+void AGameFlowManager::RefreshTeamPicker()
+{
+	const UMatchSubsystem* Match = GetGameInstance() ? GetGameInstance()->GetSubsystem<UMatchSubsystem>() : nullptr;
+	if (!Match || Screen != EMenuScreen::Teams)
+	{
+		return;
+	}
+	auto Line = [Match](EMatchTeam Team)
+	{
+		const TArray<FString>& Names = Match->GetRoomNames(Team);
+		const FString Full = Names.Num() >= Match->GetMaxPerTeam() ? TEXT("  (full)") : TEXT("");
+		return FString::Printf(TEXT("%s: %s%s"), *MatchTeamName(Team), Names.IsEmpty() ? TEXT("nobody yet") : *FString::Join(Names, TEXT(", ")), *Full);
+	};
+	const FString Text = Match->GetStatus() == EMatchStatus::Error
+		? TEXT("Error: ") + Match->GetLastError()
+		: Line(EMatchTeam::Red) + TEXT("\n") + Line(EMatchTeam::Blue);
+	SubtitleText->SetText(FText::FromString(Text));
+}
+
+void AGameFlowManager::LeaveTeamPicker()
+{
+	UMatchSubsystem* Match = GetGameInstance() ? GetGameInstance()->GetSubsystem<UMatchSubsystem>() : nullptr;
+	if (Match && PickerHandle.IsValid())
+	{
+		Match->OnRoomInfo.Remove(PickerHandle);
+	}
+	PickerHandle.Reset();
+	PickerRoom.Reset();
+}
+
+void AGameFlowManager::StartVersus(const FString& Room, bool bBlueTeam)
+{
+	// Copy first: Room may be PickerRoom itself, which LeaveTeamPicker clears.
+	const FString RoomCode = Room.ToUpper();
+	LeaveTeamPicker();
 	if (!Spawner || !Spawner->bAllowVersus || !GunClass)
 	{
 		return;
@@ -482,7 +607,7 @@ void AGameFlowManager::StartVersus(const FString& Room)
 	// The relay wants 3 x A-Z/0-9; players who never set initials get a random P## name.
 	const UCyclopsSaveGame* Save = UCyclopsSaveGame::LoadOrCreate();
 	const FString Name = Save->Initials.Len() == 3 ? Save->Initials : FString::Printf(TEXT("P%02d"), static_cast<int32>(FDateTime::Now().GetTicks() / ETimespan::TicksPerMillisecond % 100)) /* clock, not FMath::Rand: unseeded, so every fresh install got the same name */;
-	Versus->Begin(Room.ToUpper(), Name, Spawner);
+	Versus->Begin(RoomCode, Name, bBlueTeam ? EMatchTeam::Blue : EMatchTeam::Red, Spawner);
 }
 
 void AGameFlowManager::LeaveVersus()
@@ -520,42 +645,39 @@ void AGameFlowManager::ShowVersusPanel(EVersusPanel Panel, bool bReposition)
 	case EVersusPanel::Death:
 		// No buttons: it goes away by itself when we respawn.
 		Title = TEXT("SHOT");
-		Subtitle = FString::Printf(TEXT("by %s - back in a moment\n%s"), *Versus->GetPeerName(), *Versus->GetScoreLine());
+		Subtitle = FString::Printf(TEXT("by %s - back in a moment\n%s"), *Versus->GetKillerName(), *Versus->GetScoreLine());
 		break;
 	case EVersusPanel::Results:
 		Title = Versus->GetResultTitle();
+		Subtitle = Versus->GetResultSubtitle();
 		if (Versus->WantsRematch())
 		{
-			Subtitle = FString::Printf(TEXT("%s\nWaiting for %s..."), *Versus->GetScoreLine(), *Versus->GetPeerName());
-			ConfigureButton(0, EMenuButton::LeaveVersus, TEXT("LEAVE"), RowCentre, ButtonSize);
+			Subtitle += FString::Printf(TEXT("\nWaiting for %d more to ask for a rematch..."), Versus->GetRematchWaitingCount());
+			ConfigureButton(0, EMenuButton::LeaveVersus, TEXT("LEAVE"), Column(0), ColumnButtonSize);
 		}
 		else
 		{
-			Subtitle = Versus->GetScoreLine();
-			if (Versus->PeerWantsRematch())
-			{
-				Subtitle += FString::Printf(TEXT("\n%s wants a rematch"), *Versus->GetPeerName());
-			}
-			ConfigureButton(0, EMenuButton::Rematch, TEXT("REMATCH"), RowCentre, ButtonSize);
-			ConfigureButton(1, EMenuButton::LeaveVersus, TEXT("LEAVE"), RowLeft, ButtonSize);
+			ConfigureButton(0, EMenuButton::Rematch, TEXT("REMATCH"), Column(0), ColumnButtonSize);
+			ConfigureButton(1, EMenuButton::LeaveVersus, TEXT("LEAVE"), Column(1), ColumnButtonSize);
 		}
 		break;
 	default: // pause / waiting for an opponent / error
 		Title = TEXT("VERSUS");
 		Subtitle = Versus->DescribeStatus();
-		if (bVersusPlaced && Versus->IsPaired())
+		if (bVersusPlaced && Versus->IsRoundActive())
 		{
-			ConfigureButton(0, EMenuButton::Resume, TEXT("RESUME"), RowCentre, ButtonSize);
-			ConfigureButton(1, EMenuButton::LeaveVersus, TEXT("LEAVE"), RowLeft, ButtonSize);
+			ConfigureButton(0, EMenuButton::Resume, TEXT("RESUME"), Column(0), ColumnButtonSize);
+			ConfigureButton(1, EMenuButton::LeaveVersus, TEXT("LEAVE"), Column(1), ColumnButtonSize);
 		}
 		else
 		{
-			ConfigureButton(0, EMenuButton::LeaveVersus, TEXT("LEAVE"), RowCentre, ButtonSize);
+			ConfigureButton(0, EMenuButton::LeaveVersus, TEXT("LEAVE"), Column(0), ColumnButtonSize);
 		}
 		break;
 	}
 	SetInitialsVisible(false);
 	SetLeaderboardVisible(false);
+	Screen = EMenuScreen::Versus;
 	ShowMenu(Title, Subtitle, bReposition);
 }
 
@@ -595,7 +717,7 @@ void AGameFlowManager::HandleVersusEvent(EVersusEvent Event)
 			bVersusPlaced = true;
 			if (Spawner)
 			{
-				Spawner->BeginFreeRoam(Versus->GetSlot());
+				Spawner->BeginFreeRoam(Versus->GetTeamIndex());
 			}
 		}
 		ResumeVersus();
@@ -622,9 +744,9 @@ void AGameFlowManager::HandleVersusEvent(EVersusEvent Event)
 		ShowVersusPanel(EVersusPanel::Results, /*bReposition*/ true);
 		break;
 	default: // Status / Score
-		if (!Versus->IsPaired() && VersusPanel == EVersusPanel::None)
+		if (!Versus->IsRoundActive() && VersusPanel == EVersusPanel::None)
 		{
-			PauseVersus(); // they left / connection lost mid-round: stop and say so
+			PauseVersus(); // waiting for players / connection lost: stop and say so
 		}
 		else if (VersusPanel != EVersusPanel::None)
 		{
@@ -639,20 +761,17 @@ void AGameFlowManager::HandlePauseInput(const FInputActionValue& Value)
 	switch (State)
 	{
 	case EGameFlowState::Title:
-		if (!bEditingInitials)
-		{
-			StartGame();
-		}
-		break;
+		break; // the main menu is driven by stick + A / B
 	case EGameFlowState::Playing: PauseGame(); break;
 	case EGameFlowState::Paused:  ResumeGame(); break;
+	case EGameFlowState::Exploring: bMenuVisible ? ResumeExplore() : PauseExplore(); break;
 	case EGameFlowState::Versus:
 		// The death and results panels aren't pausable; the pause panel toggles.
 		if (VersusPanel == EVersusPanel::None)
 		{
 			PauseVersus();
 		}
-		else if (VersusPanel == EVersusPanel::Pause && bVersusPlaced && Versus && Versus->IsPaired())
+		else if (VersusPanel == EVersusPanel::Pause && bVersusPlaced && Versus && Versus->IsRoundActive())
 		{
 			ResumeVersus();
 		}
@@ -663,45 +782,193 @@ void AGameFlowManager::HandlePauseInput(const FInputActionValue& Value)
 
 void AGameFlowManager::ShowTitle(bool bReposition)
 {
+	if (State == EGameFlowState::Exploring)
+	{
+		EndExplore();
+	}
 	State = EGameFlowState::Title;
 	bEditingInitials = false;
+	bEditingRoom = false;
 	if (Spawner)
 	{
 		Spawner->ResetSpawner();
 	}
 	SetBeamsPaused(false, /*bRefill*/ true);
 
-	const UCyclopsSaveGame* Save = UCyclopsSaveGame::LoadOrCreate();
 	ClearButtons();
-	ConfigureButton(0, EMenuButton::Start, TEXT("START"), RowCentre, ButtonSize);
-	ConfigureButton(1, EMenuButton::EditName, Save->Initials.IsEmpty() ? FString(TEXT("SET NAME")) : TEXT("NAME ") + Save->Initials, RowRight, ButtonSize);
+	ConfigureButton(0, EMenuButton::Solo, TEXT("SOLO"), Column(0), ColumnButtonSize);
+	ConfigureButton(1, EMenuButton::VersusMenu, TEXT("VERSUS"), Column(1), ColumnButtonSize);
+	ConfigureButton(2, EMenuButton::ExploreMenu, TEXT("EXPLORE"), Column(2), ColumnButtonSize);
+	ConfigureButton(3, EMenuButton::Options, TEXT("OPTIONS"), Column(3), ColumnButtonSize);
 
-	if (!OtherLevel.IsNull() && !OtherLevelLabel.IsEmpty())
-	{
-		ConfigureButton(2, EMenuButton::SwitchLevel, OtherLevelLabel, RowLeft, ButtonSize);
-	}
-	// Small buttons under the main row: weapon toggle and versus side by side (or one centred).
-	const bool bOfferVersus = Spawner && Spawner->bAllowVersus && GunClass;
-	const float SmallButtonSide = IsGunAllowed() && bOfferVersus ? WeaponToggleSize.X * 0.5f + 4.f : 0.f;
-	if (IsGunAllowed())
-	{
-		ConfigureButton(3, EMenuButton::ToggleWeapon, bUsingGun ? TEXT("USE BEAM") : TEXT("USE GUN"),
-			WeaponTogglePosition + FVector2D(SmallButtonSide, 0.f), WeaponToggleSize, 5.5f);
-	}
-	if (bOfferVersus)
-	{
-		ConfigureButton(4, EMenuButton::Versus, TEXT("VERSUS"), WeaponTogglePosition - FVector2D(SmallButtonSide, 0.f), WeaponToggleSize, 5.5f);
-	}
-
-	FString Subtitle = GetModeName() + (bUsingGun ? TEXT("      Shoot START to begin      Menu button pauses") : TEXT("      Blast START to begin      Menu button pauses"));
+	const UCyclopsSaveGame* Save = UCyclopsSaveGame::LoadOrCreate();
+	FString Subtitle = GetModeName() + TEXT("      Stick to choose, A to select");
 	if (const int32 Best = Save->GetBest(GetMode()); Best > 0)
 	{
-		Subtitle += FString::Printf(TEXT("\nYour best: %d"), Best);
+		Subtitle += FString::Printf(TEXT("\nYour best here: %d"), Best);
 	}
 	SetInitialsVisible(false);
 	SetLeaderboardVisible(true);
+	Screen = EMenuScreen::Main;
 	ShowMenu(TEXT("CYCLOPS"), Subtitle, bReposition);
 	FetchLeaderboard();
+}
+
+void AGameFlowManager::ShowSoloLevels()
+{
+	ClearButtons();
+	int32 Row = 0;
+	for (int32 i = 0; i < UE_ARRAY_COUNT(MenuLevels); ++i)
+	{
+		if (MenuLevels[i].bSolo)
+		{
+			ConfigureButton(Row, EMenuButton::StartLevel, MenuLevels[i].Label, Column(Row), ColumnButtonSize, 7.5f, i);
+			++Row;
+		}
+	}
+	ConfigureButton(Row, EMenuButton::Back, TEXT("BACK"), Column(Row), ColumnButtonSize);
+	SetLeaderboardVisible(false);
+	Screen = EMenuScreen::SoloLevels;
+	ShowMenu(TEXT("SOLO"), TEXT("Arena: stand your ground\nStreets, Kasbah: fight your way to the exit"), /*bReposition*/ false);
+}
+
+void AGameFlowManager::ShowVersusLevels()
+{
+	ClearButtons();
+	int32 Row = 0;
+	for (int32 i = 0; i < UE_ARRAY_COUNT(MenuLevels); ++i)
+	{
+		if (MenuLevels[i].bVersus)
+		{
+			ConfigureButton(Row, EMenuButton::VersusLevel, MenuLevels[i].Label, Column(Row), ColumnButtonSize, 7.5f, i);
+			++Row;
+		}
+	}
+	ConfigureButton(Row, EMenuButton::Back, TEXT("BACK"), Column(Row), ColumnButtonSize);
+	SetLeaderboardVisible(false);
+	Screen = EMenuScreen::VersusLevels;
+	ShowMenu(TEXT("VERSUS"), TEXT("Online, Red vs Blue      Pick a level"), /*bReposition*/ false);
+}
+
+void AGameFlowManager::ShowExploreLevels()
+{
+	ClearButtons();
+	int32 Row = 0;
+	for (int32 i = 0; i < UE_ARRAY_COUNT(MenuLevels); ++i)
+	{
+		if (MenuLevels[i].bExplore)
+		{
+			ConfigureButton(Row, EMenuButton::ExploreLevel, MenuLevels[i].Label, Column(Row), ColumnButtonSize, 7.5f, i);
+			++Row;
+		}
+	}
+	ConfigureButton(Row, EMenuButton::Back, TEXT("BACK"), Column(Row), ColumnButtonSize);
+	SetLeaderboardVisible(false);
+	Screen = EMenuScreen::ExploreLevels;
+	ShowMenu(TEXT("EXPLORE"), TEXT("Walk around a level, no enemies"), /*bReposition*/ false);
+}
+
+void AGameFlowManager::ShowOptions()
+{
+	const UCyclopsSaveGame* Save = UCyclopsSaveGame::LoadOrCreate();
+	ClearButtons();
+	ConfigureButton(0, EMenuButton::ToggleWeapon, bUsingGun ? TEXT("WEAPON: GUN") : TEXT("WEAPON: BEAM"), Column(0), ColumnButtonSize);
+	ConfigureButton(1, EMenuButton::EditName, Save->Initials.IsEmpty() ? FString(TEXT("SET NAME")) : TEXT("NAME: ") + Save->Initials, Column(1), ColumnButtonSize);
+	ConfigureButton(2, EMenuButton::Back, TEXT("BACK"), Column(2), ColumnButtonSize);
+	SetLeaderboardVisible(false);
+	Screen = EMenuScreen::Options;
+	ShowMenu(TEXT("OPTIONS"), TEXT("Gun: aim with your eyes, triggers fire, B / X reload\nBeam: triggers fire your optic blast"), /*bReposition*/ false);
+}
+
+void AGameFlowManager::GoToLevel(int32 LevelIndex, ELevelEntry Entry)
+{
+	if (LevelIndex < 0 || LevelIndex >= UE_ARRAY_COUNT(MenuLevels))
+	{
+		return;
+	}
+	const FMenuLevel& Level = MenuLevels[LevelIndex];
+	const bool bHere = GetWorld()->GetOutermost()->GetName().EndsWith(Level.MapName);
+	if (bHere)
+	{
+		switch (Entry)
+		{
+		case ELevelEntry::Solo:    StartGame(); break;
+		case ELevelEntry::Versus:  ShowRoomEditor(); break;
+		case ELevelEntry::Explore: StartExplore(); break;
+		}
+		return;
+	}
+	HideMenu();
+	const TCHAR* Option = Entry == ELevelEntry::Versus ? VersusOption : Entry == ELevelEntry::Explore ? ExploreOption : StartOption;
+	UGameplayStatics::OpenLevel(this, FName(Level.Path), /*bAbsolute*/ true, Option);
+}
+
+// ---- Explore ----
+
+void AGameFlowManager::StartExplore()
+{
+	if (!Spawner || !Spawner->bAllowVersus) // free roam is what versus uses; levels without it have nowhere to walk
+	{
+		ShowTitle();
+		return;
+	}
+	HideMenu();
+	SetInitialsVisible(false);
+	SetLeaderboardVisible(false);
+	bEditingInitials = false;
+	if (Gun)
+	{
+		Gun->Refill();
+	}
+	SetBeamsPaused(false, /*bRefill*/ true);
+	State = EGameFlowState::Exploring;
+	Spawner->ResetSpawner(); // no run, no enemies
+	Spawner->BeginFreeRoam(0);
+	Spawner->SetHudOverride(true, TEXT("EXPLORE"), FString());
+}
+
+void AGameFlowManager::PauseExplore()
+{
+	if (State != EGameFlowState::Exploring)
+	{
+		return;
+	}
+	if (Spawner)
+	{
+		Spawner->SetGamePaused(true); // stand still while the menu is up
+	}
+	PlayUISound(PauseSound);
+	ClearButtons();
+	ConfigureButton(0, EMenuButton::Resume, TEXT("RESUME"), Column(0), ColumnButtonSize);
+	ConfigureButton(1, EMenuButton::MainMenu, TEXT("MAIN MENU"), Column(1), ColumnButtonSize);
+	SetInitialsVisible(false);
+	SetLeaderboardVisible(false);
+	Screen = EMenuScreen::Pause;
+	ShowMenu(TEXT("EXPLORE"), GetModeName());
+}
+
+void AGameFlowManager::ResumeExplore()
+{
+	if (State != EGameFlowState::Exploring)
+	{
+		return;
+	}
+	HideMenu();
+	if (Spawner)
+	{
+		Spawner->SetGamePaused(false);
+	}
+	PlayUISound(PauseSound);
+}
+
+void AGameFlowManager::EndExplore()
+{
+	if (Spawner)
+	{
+		Spawner->EndFreeRoam();
+		Spawner->SetHudOverride(false);
+		Spawner->SetGamePaused(false);
+	}
 }
 
 void AGameFlowManager::StartGame()
@@ -739,14 +1006,15 @@ void AGameFlowManager::PauseGame()
 	PlayUISound(PauseSound);
 
 	ClearButtons();
-	ConfigureButton(0, EMenuButton::Resume, TEXT("RESUME"), RowCentre, ButtonSize);
-	ConfigureButton(1, EMenuButton::Restart, TEXT("RESTART"), RowLeft, ButtonSize);
-	ConfigureButton(2, EMenuButton::MainMenu, TEXT("MAIN MENU"), RowRight, ButtonSize);
+	ConfigureButton(0, EMenuButton::Resume, TEXT("RESUME"), Column(0), ColumnButtonSize);
+	ConfigureButton(1, EMenuButton::Restart, TEXT("RESTART"), Column(1), ColumnButtonSize);
+	ConfigureButton(2, EMenuButton::MainMenu, TEXT("MAIN MENU"), Column(2), ColumnButtonSize);
 	const FString Score = Spawner
 		? FString::Printf(TEXT("Score %d    Lives %d"), Spawner->GetScore(), Spawner->GetLives())
 		: FString();
 	SetInitialsVisible(false);
 	SetLeaderboardVisible(false);
+	Screen = EMenuScreen::Pause;
 	ShowMenu(TEXT("PAUSED"), Score);
 }
 
@@ -810,12 +1078,13 @@ void AGameFlowManager::ShowGameOver(bool bReposition)
 	const UCyclopsSaveGame* Save = UCyclopsSaveGame::LoadOrCreate();
 
 	ClearButtons();
-	ConfigureButton(0, EMenuButton::PlayAgain, TEXT("PLAY AGAIN"), RowCentre, ButtonSize);
-	ConfigureButton(1, EMenuButton::MainMenu, TEXT("MAIN MENU"), RowLeft, ButtonSize);
-	ConfigureButton(2, EMenuButton::EditName, TEXT("NAME ") + Save->Initials, RowRight, ButtonSize);
+	ConfigureButton(0, EMenuButton::PlayAgain, TEXT("PLAY AGAIN"), Column(0), ColumnButtonSize);
+	ConfigureButton(1, EMenuButton::EditName, Save->Initials.IsEmpty() ? FString(TEXT("SET NAME")) : TEXT("NAME: ") + Save->Initials, Column(1), ColumnButtonSize);
+	ConfigureButton(2, EMenuButton::MainMenu, TEXT("MAIN MENU"), Column(2), ColumnButtonSize);
 
 	SetInitialsVisible(false);
 	SetLeaderboardVisible(true);
+	Screen = EMenuScreen::GameOver;
 	ShowMenu(bLastCompleted ? TEXT("ESCAPED!") : TEXT("GAME OVER"), FString(), bReposition);
 	RefreshGameOverText();
 }
@@ -866,15 +1135,15 @@ void AGameFlowManager::ShowInitialsEditor(bool bReposition)
 	ClearButtons();
 	for (int32 i = 0; i < 3; ++i)
 	{
-		const float Y = LetterSpacing * (1 - i);
-		ConfigureButton(i, EMenuButton::LetterUp, TEXT("+"), FVector2D(Y, LetterUpZ), LetterButtonSize, 10.f, i);
-		ConfigureButton(3 + i, EMenuButton::LetterDown, TEXT("-"), FVector2D(Y, LetterDownZ), LetterButtonSize, 10.f, i);
+		// Labels are the letters themselves (RefreshInitialsLetters); stick up/down changes the highlighted one.
+		ConfigureButton(i, EMenuButton::Letter, EditInitials.Mid(i, 1), FVector2D(LetterSpacing * (1 - i), LetterZ), LetterButtonSize, 16.f, i);
 	}
-	ConfigureButton(6, EMenuButton::NameDone, TEXT("OK"), OkPosition, OkSize);
+	ConfigureButton(3, EMenuButton::NameDone, TEXT("OK"), OkPosition, OkSize);
 
 	RefreshInitialsLetters();
-	SetInitialsVisible(true);
-	ShowMenu(TEXT("INITIALS"), FString(), bReposition);
+	SetInitialsVisible(false);
+	Screen = EMenuScreen::Name;
+	ShowMenu(TEXT("INITIALS"), TEXT("Stick left / right: letter      up / down: change      A: OK"), bReposition);
 }
 
 void AGameFlowManager::RefreshInitialsLetters()
@@ -882,6 +1151,13 @@ void AGameFlowManager::RefreshInitialsLetters()
 	for (int32 i = 0; i < InitialLetters.Num(); ++i)
 	{
 		InitialLetters[i]->SetText(FText::FromString(EditInitials.Mid(i, 1)));
+	}
+	for (FButtonSlot& Slot : Slots)
+	{
+		if (Slot.Action == EMenuButton::Letter)
+		{
+			Slot.Label->SetText(FText::FromString(EditInitials.Mid(Slot.Param, 1)));
+		}
 	}
 }
 
@@ -1050,9 +1326,9 @@ void AGameFlowManager::ConfigureButton(int32 Index, EMenuButton Action, const FS
 	FButtonSlot& Slot = Slots[Index];
 	Slot.Action = Action;
 	Slot.Param = Param;
+	Slot.Position = Position;
 	Slot.Size = Size;
-	Slot.Charge = 0.f;
-	Slot.LastHitTime = -1.f;
+	Slot.Highlight = 0.f;
 
 	const FVector Location(0.f, Position.X, Position.Y);
 	Slot.Panel->SetRelativeLocation(Location);
@@ -1066,7 +1342,7 @@ void AGameFlowManager::ConfigureButton(int32 Index, EMenuButton Action, const FS
 	const bool bUsed = Action != EMenuButton::None;
 	Slot.Visual->SetVisibility(bUsed);
 	Slot.Label->SetVisibility(bUsed);
-	SetButtonCollision(Slot.Panel, false); // enabled in ShowMenu
+	SetButtonCollision(Slot.Panel, false); // menus are navigated with the controller, not shot
 }
 
 void AGameFlowManager::ShowMenu(const FString& Title, const FString& Subtitle, bool bReposition)
@@ -1078,14 +1354,12 @@ void AGameFlowManager::ShowMenu(const FString& Title, const FString& Subtitle, b
 	TitleText->SetText(FText::FromString(Title));
 	SubtitleText->SetText(FText::FromString(Subtitle));
 	SetActorHiddenInGame(false);
-	for (const FButtonSlot& Slot : Slots)
-	{
-		SetButtonCollision(Slot.Panel, Slot.Action != EMenuButton::None);
-	}
+	ResetFocus();
+	SetMenuInputActive(true);
 	bMenuVisible = true;
 	if (Gun)
 	{
-		Gun->SetFreeFire(true); // shooting menu buttons doesn't use ammo
+		Gun->SetMenuOpen(true); // no shooting while a menu is open
 	}
 	MenuOpenTime = GetWorld()->GetTimeSeconds();
 	if (Spawner)
@@ -1097,14 +1371,12 @@ void AGameFlowManager::ShowMenu(const FString& Title, const FString& Subtitle, b
 void AGameFlowManager::HideMenu()
 {
 	SetActorHiddenInGame(true);
-	for (const FButtonSlot& Slot : Slots)
-	{
-		SetButtonCollision(Slot.Panel, false);
-	}
+	SetMenuInputActive(false);
+	Screen = EMenuScreen::None;
 	bMenuVisible = false;
 	if (Gun)
 	{
-		Gun->SetFreeFire(false);
+		Gun->SetMenuOpen(false);
 	}
 	if (Spawner)
 	{
@@ -1133,7 +1405,7 @@ void AGameFlowManager::PlaceInFrontOfPlayer()
 
 	float BestYaw = ViewYaw;
 	float BestClear = -1.f;
-	bool bFoundRoom = false;
+	float FoundDistance = -1.f; // > 0 once a direction with room for the whole menu is found
 	for (const float Offset : MenuCandidateYaws)
 	{
 		const float Yaw = ViewYaw + Offset;
@@ -1145,11 +1417,15 @@ void AGameFlowManager::PlaceInFrontOfPlayer()
 		{
 			Clear = Hit.Distance;
 		}
-		if (Clear >= Reach && !GetWorld()->OverlapAnyTestByObjectType(Centre + Direction * MenuDistance,
-			FRotator(0.f, Yaw, 0.f).Quaternion(), Statics, FCollisionShape::MakeBox(MenuFootprintHalfExtent), Params))
+		// Full distance where there's room; straight ahead also takes a closer spot (e.g. facing a wall a couple of
+		// metres away) rather than swinging the menu round to the side.
+		const float Distance = Clear >= Reach ? MenuDistance : Offset == 0.f ? Clear - MenuClearance : -1.f;
+		if ((Distance >= MenuDistance || Distance >= MinAheadMenuDistance) && !GetWorld()->OverlapAnyTestByObjectType(
+			Centre + Direction * Distance, FRotator(0.f, Yaw, 0.f).Quaternion(), Statics,
+			FCollisionShape::MakeBox(MenuFootprintHalfExtent), Params))
 		{
 			BestYaw = Yaw;
-			bFoundRoom = true;
+			FoundDistance = Distance;
 			break;
 		}
 		if (Clear > BestClear)
@@ -1159,64 +1435,13 @@ void AGameFlowManager::PlaceInFrontOfPlayer()
 		}
 	}
 
-	const float Distance = bFoundRoom ? MenuDistance : FMath::Clamp(BestClear - MenuClearance, MinMenuDistance, MenuDistance);
+	const float Distance = FoundDistance > 0.f ? FoundDistance : FMath::Clamp(BestClear - MenuClearance, MinMenuDistance, MenuDistance);
 	SetActorLocationAndRotation(Centre + FRotator(0.f, BestYaw, 0.f).Vector() * Distance, FRotator(0.f, BestYaw + 180.f, 0.f));
-}
-
-AGameFlowManager::FButtonSlot* AGameFlowManager::FindSlot(const UPrimitiveComponent* Component)
-{
-	return Slots.FindByPredicate([Component](const FButtonSlot& Slot) { return Slot.Panel == Component; });
-}
-
-float AGameFlowManager::TakeDamage(float DamageAmount, const FDamageEvent& DamageEvent, AController* EventInstigator, AActor* DamageCauser)
-{
-	// Ignore the first moment after opening, so a beam that was already firing doesn't press anything.
-	const float Now = GetWorld()->GetTimeSeconds();
-	if (!bMenuVisible || Now - MenuOpenTime < 0.4f || !DamageEvent.IsOfType(FPointDamageEvent::ClassID))
-	{
-		return 0.f;
-	}
-
-	const FHitResult& Hit = static_cast<const FPointDamageEvent&>(DamageEvent).HitInfo;
-	FButtonSlot* Slot = FindSlot(Hit.GetComponent());
-	if (!Slot || Slot->Action == EMenuButton::None)
-	{
-		return 0.f;
-	}
-
-	Slot->Charge += DamageAmount;
-	Slot->LastHitTime = Now;
-	if (Slot->Charge >= ChargeRequired)
-	{
-		// Copy: pressing reconfigures the slots.
-		const EMenuButton Action = Slot->Action;
-		const int32 Param = Slot->Param;
-		PressButton(Action, Param);
-	}
-	return DamageAmount;
 }
 
 void AGameFlowManager::PressButton(EMenuButton Action, int32 Param)
 {
-	for (FButtonSlot& Slot : Slots)
-	{
-		Slot.Charge = 0.f;
-	}
 	PlayUISound(ConfirmSound);
-
-	const int32 CharsetLen = FCString::Strlen(InitialsCharset);
-	auto StepLetter = [this, Param, CharsetLen](int32 Step)
-	{
-		if (Param < 0 || Param >= EditInitials.Len())
-		{
-			return;
-		}
-		int32 Index = 0;
-		FString(InitialsCharset).FindChar(EditInitials[Param], Index);
-		Index = (Index + Step + CharsetLen) % CharsetLen;
-		EditInitials[Param] = InitialsCharset[Index];
-		RefreshInitialsLetters();
-	};
 
 	switch (Action)
 	{
@@ -1229,22 +1454,31 @@ void AGameFlowManager::PressButton(EMenuButton Action, int32 Param)
 		}
 		StartGame();
 		break;
-	case EMenuButton::Resume:     State == EGameFlowState::Versus ? ResumeVersus() : ResumeGame(); break;
-	case EMenuButton::Versus:     ShowRoomEditor(); break;
+	case EMenuButton::Resume:
+		State == EGameFlowState::Versus ? ResumeVersus() : State == EGameFlowState::Exploring ? ResumeExplore() : ResumeGame();
+		break;
+	case EMenuButton::Solo:       ShowSoloLevels(); break;
+	case EMenuButton::VersusMenu: ShowVersusLevels(); break;
+	case EMenuButton::Options:    ShowOptions(); break;
+	case EMenuButton::Back:       MenuBack(); break;
+	case EMenuButton::ExploreMenu: ShowExploreLevels(); break;
+	case EMenuButton::StartLevel: GoToLevel(Param, ELevelEntry::Solo); break;
+	case EMenuButton::VersusLevel: GoToLevel(Param, ELevelEntry::Versus); break;
+	case EMenuButton::ExploreLevel: GoToLevel(Param, ELevelEntry::Explore); break;
+	case EMenuButton::Letter:
+		// A on a letter: on to the next one (then OK).
+		ResetFocus(Param + 1);
+		break;
 	case EMenuButton::LeaveVersus: LeaveVersus(); break;
+	case EMenuButton::JoinRed:    StartVersus(PickerRoom, /*bBlueTeam*/ false); break;
+	case EMenuButton::JoinBlue:   StartVersus(PickerRoom, /*bBlueTeam*/ true); break;
 	case EMenuButton::Rematch:    if (Versus) { Versus->RequestRematch(); } break;
 	case EMenuButton::MainMenu:   ShowTitle(); break;
 	case EMenuButton::EditName:   ShowInitialsEditor(/*bReposition*/ false); break;
-	case EMenuButton::SwitchLevel:
-		HideMenu();
-		UGameplayStatics::OpenLevelBySoftObjectPtr(this, OtherLevel, /*bAbsolute*/ true, StartOption);
-		break;
 	case EMenuButton::ToggleWeapon:
 		SetUseGun(!bUsingGun);
-		ShowTitle(/*bReposition*/ false);
+		ShowOptions();
 		break;
-	case EMenuButton::LetterUp:   StepLetter(1); break;   // hold the beam on it to keep stepping
-	case EMenuButton::LetterDown: StepLetter(-1); break;
 	case EMenuButton::NameDone:
 	{
 		UCyclopsSaveGame* Save = UCyclopsSaveGame::LoadOrCreate();
@@ -1256,7 +1490,7 @@ void AGameFlowManager::PressButton(EMenuButton Action, int32 Param)
 			SetInitialsVisible(false);
 			Save->LastRoom = EditInitials;
 			Save->Save();
-			StartVersus(EditInitials);
+			ShowTeamPicker(EditInitials);
 			break;
 		}
 		Save->Initials = EditInitials;
@@ -1271,11 +1505,209 @@ void AGameFlowManager::PressButton(EMenuButton Action, int32 Param)
 		}
 		else
 		{
-			ShowTitle();
+			ShowOptions(); // the name is edited from OPTIONS
 		}
 		break;
 	}
 	default: break;
+	}
+}
+
+// ---- Controller navigation ----
+
+void AGameFlowManager::SetMenuInputActive(bool bActive)
+{
+	if (bMenuInputActive == bActive || !MenuContext)
+	{
+		return;
+	}
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	UEnhancedInputLocalPlayerSubsystem* Input = PC ? ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PC->GetLocalPlayer()) : nullptr;
+	if (!Input)
+	{
+		return;
+	}
+	// Higher priority than walking / gameplay: while a menu is open the sticks and A / B belong to it.
+	bActive ? Input->AddMappingContext(MenuContext, 5) : Input->RemoveMappingContext(MenuContext);
+	bMenuInputActive = bActive;
+	bNavLatched = true; // ignore a stick that's already held as the menu opens
+}
+
+void AGameFlowManager::ResetFocus(int32 Preferred)
+{
+	if (Slots.IsValidIndex(Preferred) && Slots[Preferred].Action != EMenuButton::None)
+	{
+		FocusIndex = Preferred;
+		return;
+	}
+	for (int32 i = 0; i < Slots.Num(); ++i)
+	{
+		if (Slots[i].Action != EMenuButton::None)
+		{
+			FocusIndex = i;
+			return;
+		}
+	}
+}
+
+void AGameFlowManager::StepLetter(int32 LetterIndex, int32 Step)
+{
+	if (LetterIndex < 0 || LetterIndex >= EditInitials.Len())
+	{
+		return;
+	}
+	const int32 CharsetLen = FCString::Strlen(InitialsCharset);
+	int32 Index = 0;
+	FString(InitialsCharset).FindChar(EditInitials[LetterIndex], Index);
+	EditInitials[LetterIndex] = InitialsCharset[(Index + Step + CharsetLen) % CharsetLen];
+	RefreshInitialsLetters();
+}
+
+void AGameFlowManager::MenuMove(FVector2D Direction)
+{
+	if (!bMenuVisible || !Slots.IsValidIndex(FocusIndex) || Direction.IsNearlyZero())
+	{
+		return;
+	}
+	const FButtonSlot& Current = Slots[FocusIndex];
+	// On a letter, up / down changes it instead of moving.
+	if (Current.Action == EMenuButton::Letter && FMath::Abs(Direction.Y) > FMath::Abs(Direction.X))
+	{
+		StepLetter(Current.Param, Direction.Y > 0.f ? 1 : -1);
+		return;
+	}
+	// Nearest button roughly in that direction. Menu positions: X = +Y is the player's LEFT, so flip it.
+	const FVector2D Wanted = Direction.GetSafeNormal();
+	int32 Best = INDEX_NONE;
+	float BestScore = TNumericLimits<float>::Max();
+	for (int32 i = 0; i < Slots.Num(); ++i)
+	{
+		if (i == FocusIndex || Slots[i].Action == EMenuButton::None)
+		{
+			continue;
+		}
+		const FVector2D Offset(-(Slots[i].Position.X - Current.Position.X), Slots[i].Position.Y - Current.Position.Y);
+		const float Along = FVector2D::DotProduct(Offset, Wanted);
+		if (Along <= 1.f)
+		{
+			continue; // not in that direction
+		}
+		const float Across = FMath::Abs(FVector2D::CrossProduct(Offset, Wanted));
+		const float Score = Along + Across * 2.f; // prefer straight lines
+		if (Score < BestScore)
+		{
+			BestScore = Score;
+			Best = i;
+		}
+	}
+	if (Best != INDEX_NONE)
+	{
+		FocusIndex = Best;
+		PlayUISound(PauseSound); // a tick
+	}
+}
+
+void AGameFlowManager::MenuSelect()
+{
+	if (bMenuVisible && Slots.IsValidIndex(FocusIndex) && Slots[FocusIndex].Action != EMenuButton::None)
+	{
+		// Copy: pressing reconfigures the slots.
+		const EMenuButton Action = Slots[FocusIndex].Action;
+		const int32 Param = Slots[FocusIndex].Param;
+		PressButton(Action, Param);
+	}
+}
+
+void AGameFlowManager::MenuBack()
+{
+	if (!bMenuVisible)
+	{
+		return;
+	}
+	switch (Screen)
+	{
+	case EMenuScreen::SoloLevels:
+	case EMenuScreen::VersusLevels:
+	case EMenuScreen::ExploreLevels:
+	case EMenuScreen::Options:
+		ShowTitle(/*bReposition*/ false);
+		break;
+	case EMenuScreen::Name:
+		State == EGameFlowState::GameOver ? ShowGameOver(false) : ShowOptions();
+		break;
+	case EMenuScreen::RoomCode:
+		bEditingRoom = false;
+		ShowVersusLevels();
+		break;
+	case EMenuScreen::Teams:
+		if (UMatchSubsystem* Match = GetGameInstance() ? GetGameInstance()->GetSubsystem<UMatchSubsystem>() : nullptr)
+		{
+			Match->Leave(); // stop peeking
+		}
+		LeaveTeamPicker();
+		ShowRoomEditor();
+		break;
+	case EMenuScreen::Pause:
+		State == EGameFlowState::Exploring ? ResumeExplore() : ResumeGame();
+		break;
+	case EMenuScreen::Versus:
+		if (VersusPanel == EVersusPanel::Pause && bVersusPlaced && Versus && Versus->IsRoundActive())
+		{
+			ResumeVersus();
+		}
+		break;
+	default:
+		break; // main menu / game over: nowhere to go back to
+	}
+}
+
+FString AGameFlowManager::GetFocusedLabel() const
+{
+	return bMenuVisible && Slots.IsValidIndex(FocusIndex) ? Slots[FocusIndex].Label->Text.ToString() : FString();
+}
+
+void AGameFlowManager::HandleMenuSelectInput(const FInputActionValue& Value)
+{
+	MenuSelect();
+}
+
+void AGameFlowManager::HandleMenuBackInput(const FInputActionValue& Value)
+{
+	MenuBack();
+}
+
+void AGameFlowManager::UpdateMenuNavigation(float DeltaSeconds)
+{
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	const UEnhancedInputLocalPlayerSubsystem* Input = PC ? ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PC->GetLocalPlayer()) : nullptr;
+	const UEnhancedPlayerInput* PlayerInput = Input ? Input->GetPlayerInput() : nullptr;
+	if (!PlayerInput || !MenuNavAction)
+	{
+		return;
+	}
+	const FVector2D Stick = PlayerInput->GetActionValue(MenuNavAction).Get<FVector2D>();
+	const float Magnitude = Stick.Size();
+	if (Magnitude < NavRelease)
+	{
+		bNavLatched = false;
+		return;
+	}
+	if (Magnitude < NavPress)
+	{
+		return;
+	}
+	// Snap to the main direction, so a slightly diagonal push still goes straight.
+	const FVector2D Direction = FMath::Abs(Stick.X) > FMath::Abs(Stick.Y) ? FVector2D(FMath::Sign(Stick.X), 0.f) : FVector2D(0.f, FMath::Sign(Stick.Y));
+	if (!bNavLatched)
+	{
+		MenuMove(Direction);
+		bNavLatched = true;
+		NavRepeatTime = NavFirstRepeat;
+	}
+	else if ((NavRepeatTime -= DeltaSeconds) <= 0.f)
+	{
+		MenuMove(Direction); // held: repeat (letters step quickly)
+		NavRepeatTime = NavRepeat;
 	}
 }
 
@@ -1290,18 +1722,26 @@ void AGameFlowManager::Tick(float DeltaSeconds)
 	const float Now = GetWorld()->GetTimeSeconds();
 	AnimateGraphic(Now);
 
-	// Charge feedback: buttons glow and swell while the beam is on them, and drain when it leaves.
-	for (FButtonSlot& Slot : Slots)
+	UpdateMenuNavigation(DeltaSeconds);
+	if (Screen == EMenuScreen::Teams && (PickerPeekTimer -= DeltaSeconds) <= 0.f)
 	{
+		PickerPeekTimer = 2.f;
+		if (UMatchSubsystem* Match = GetGameInstance() ? GetGameInstance()->GetSubsystem<UMatchSubsystem>() : nullptr)
+		{
+			Match->Peek(PickerRoom);
+		}
+	}
+
+	// Highlight: the focused button glows and swells (eased so moving the focus reads smoothly).
+	for (int32 i = 0; i < Slots.Num(); ++i)
+	{
+		FButtonSlot& Slot = Slots[i];
 		if (Slot.Action == EMenuButton::None)
 		{
 			continue;
 		}
-		if (Now - Slot.LastHitTime > 0.1f)
-		{
-			Slot.Charge = FMath::Max(0.f, Slot.Charge - ChargeDecayPerSecond * DeltaSeconds);
-		}
-		const float Fraction = FMath::Clamp(Slot.Charge / ChargeRequired, 0.f, 1.f);
+		Slot.Highlight = FMath::FInterpTo(Slot.Highlight, i == FocusIndex ? 1.f : 0.f, DeltaSeconds, 18.f);
+		const float Fraction = Slot.Highlight;
 		const float Swell = 1.f + 0.12f * Fraction;
 		Slot.Visual->SetCustomPrimitiveDataFloat(3, Fraction); // Glow
 		Slot.Visual->SetRelativeScale3D(FVector(Slot.Size.Y * Swell / 100.f, Slot.Size.X * Swell / 100.f, 1.f));

@@ -40,6 +40,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Streets|Markers")
 	FName ExitTag = TEXT("LevelExit");
 
+	/** Actors with this tag (e.g. the exit gate on a versus map) are hidden while free roaming (versus, explore). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Streets|Markers")
+	FName SoloOnlyTag = TEXT("SoloOnly");
+
 	// ---- Spawning ----
 
 	/** Enemies appear between these distances further along the route than the player. */
@@ -65,7 +69,7 @@ public:
 
 	virtual void BeginFreeRoam(int32 Slot) override;
 	virtual void EndFreeRoam() override;
-	virtual void RespawnFreeRoam(int32 Slot, const FVector& AvoidLocation) override;
+	virtual void RespawnFreeRoam(int32 Slot, const TArray<FVector>& Enemies) override;
 
 	/**
 	 * Versus respawns pick from the enemy spawn markers and the two starts, preferring ones the opponent can't see
@@ -175,10 +179,12 @@ private:
 	ULocomotionComponent* EnsureLocomotion();
 	void UpdateLocomotion();
 	void PlacePlayerAtStart();
+	void SetSoloOnlyVisible(bool bVisible);
 
 	TArray<FVector> Route;
 	TArray<float> RouteCumulative;
 	TArray<FSpawnPoint> SpawnPoints;
+	TArray<TWeakObjectPtr<AActor>> SoloOnlyActors;
 	FVector ExitLocation = FVector::ZeroVector;
 	bool bHasExit = false;
 	bool bFreeRoam = false;

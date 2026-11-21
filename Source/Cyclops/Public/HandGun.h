@@ -73,8 +73,8 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Hand Gun")
 	bool IsReloading() const { return ReloadRemaining >= 0.f; }
 
-	/** While on (a menu is open), shots don't use ammo, so menu buttons don't cost a magazine. */
-	void SetFreeFire(bool bInFreeFire) { bFreeFire = bInFreeFire; }
+	/** While a menu is open the gun doesn't fire (menus are operated with the controller buttons). */
+	void SetMenuOpen(bool bInMenuOpen) { bMenuOpen = bInMenuOpen; }
 
 	/** Full magazine, no reload in progress (respawn, new run). */
 	void Refill();
@@ -218,7 +218,7 @@ public:
 	TObjectPtr<UMaterialInterface> ImpactDecalMaterial;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Hand Gun|Effects", meta = (ClampMin = "0.1", Units = "cm"))
-	float ImpactDecalSize = 4.f;
+	float ImpactDecalSize = 9.f; // half-size: an 18 cm dark mark, readable at range on pale walls
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Hand Gun|Effects", meta = (ClampMin = "0", Units = "s"))
 	float ImpactDecalLifeSpan = 20.f;
@@ -236,7 +236,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Hand Gun|Input")
 	TObjectPtr<UInputAction> FireActionLeft;
 
-	/** Early reload (A / X: the optic blast's button, unused while the gun is out). */
+	/** Early reload (B / X). */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Hand Gun|Input")
 	TObjectPtr<UInputAction> ReloadAction;
 
@@ -306,7 +306,7 @@ private:
 	int32 Ammo = 0;
 	float ReloadRemaining = -1.f; // < 0 = not reloading
 	int32 LastPipState = -1;      // what the pips currently show (only recolour on change)
-	bool bFreeFire = false;
+	bool bMenuOpen = false;
 	float Retract = 0.f;          // how far the gun is currently pulled back towards the eyes (walls)
 	bool bAttached = false;
 	bool bCanFire = true;

@@ -428,6 +428,7 @@ bool AEnemySpawner::AttachHudToCamera()
 
 void AEnemySpawner::SetHudOverride(bool bOverride, const FString& Left, const FString& Right, bool bWarn)
 {
+	const bool bWasOverride = bHudOverride;
 	bHudOverride = bOverride;
 	if (!bOverride)
 	{
@@ -437,12 +438,12 @@ void AEnemySpawner::SetHudOverride(bool bOverride, const FString& Left, const FS
 		return;
 	}
 	// Called every frame by the versus match: only touch the text renders when the text actually changes.
-	if (HudLeft != Left)
+	if (!bWasOverride || HudLeft != Left) // first call writes even empty text over the score / lives
 	{
 		HudLeft = Left;
 		Scoreboard->SetText(FText::FromString(Left));
 	}
-	if (HudRight != Right)
+	if (!bWasOverride || HudRight != Right)
 	{
 		HudRight = Right;
 		LivesText->SetText(FText::FromString(Right));

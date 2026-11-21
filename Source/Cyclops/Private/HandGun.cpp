@@ -66,15 +66,15 @@ AHandGun::AHandGun()
 	PrimaryActorTick.TickGroup = TG_PostPhysics;
 
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> Pistol(TEXT("/Game/Weapons/Pistol/Meshes/SM_Pistol.SM_Pistol"));
-	static ConstructorHelpers::FObjectFinder<USoundBase> Shot(TEXT("/Game/XRFramework/Audio/Fire_Cue.Fire_Cue"));
+	static ConstructorHelpers::FObjectFinder<USoundBase> Shot(TEXT("/Game/Cyclops/Audio/SW_Gunshot.SW_Gunshot"));
 	static ConstructorHelpers::FObjectFinder<UHapticFeedbackEffect_Base> Kick(TEXT("/Game/XRFramework/Haptics/PistolFireHapticEffect.PistolFireHapticEffect"));
 	static ConstructorHelpers::FObjectFinder<UInputAction> TriggerRight(TEXT("/Game/XRFramework/Input/Actions/IA_Shoot_Right.IA_Shoot_Right"));
 	static ConstructorHelpers::FObjectFinder<UInputAction> TriggerLeft(TEXT("/Game/XRFramework/Input/Actions/IA_Shoot_Left.IA_Shoot_Left"));
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> Cylinder(TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> Sphere(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
 	static ConstructorHelpers::FObjectFinder<UMaterialInterface> Glow(TEXT("/Game/Cyclops/Materials/M_HudBar.M_HudBar"));
-	static ConstructorHelpers::FObjectFinder<UMaterialInterface> Hole(TEXT("/Game/Cyclops/Materials/M_ScorchDecal.M_ScorchDecal"));
-	static ConstructorHelpers::FObjectFinder<UInputAction> ReloadButton(TEXT("/Game/Cyclops/Input/IA_OpticBlast.IA_OpticBlast"));
+	static ConstructorHelpers::FObjectFinder<UMaterialInterface> Hole(TEXT("/Game/Cyclops/Materials/M_BulletHole.M_BulletHole")); // dark soft disc (the beam keeps the glowing scorch)
+	static ConstructorHelpers::FObjectFinder<UInputAction> ReloadButton(TEXT("/Game/Cyclops/Input/IA_Reload.IA_Reload"));
 	static ConstructorHelpers::FObjectFinder<USoundBase> ReloadStart(TEXT("/Game/Cyclops/Audio/SW_UIConfirm.SW_UIConfirm"));
 	static ConstructorHelpers::FObjectFinder<USoundBase> ReloadDone(TEXT("/Game/Cyclops/Audio/SW_BeamReady.SW_BeamReady"));
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> Cube(TEXT("/Engine/BasicShapes/Cube.Cube"));
@@ -528,7 +528,7 @@ void AHandGun::Fire()
 void AHandGun::FireFrom(EControllerHand TriggerHand)
 {
 	const float Now = GetWorld()->GetTimeSeconds();
-	if (!bCanFire || Now - LastShotTime < MinShotInterval)
+	if (!bCanFire || bMenuOpen || Now - LastShotTime < MinShotInterval) // menus are driven by buttons, not shots
 	{
 		return;
 	}
@@ -538,16 +538,13 @@ void AHandGun::FireFrom(EControllerHand TriggerHand)
 		return;
 	}
 	// Out of rounds (or mid-reload): no shot. An empty trigger pull starts the reload if it hasn't begun.
-	if (!bFreeFire)
+	if (IsReloading() || Ammo <= 0)
 	{
-		if (IsReloading() || Ammo <= 0)
-		{
-			Reload();
-			return;
-		}
-		--Ammo;
-		UpdateAmmoPips();
+		Reload();
+		return;
 	}
+	--Ammo;
+	UpdateAmmoPips();
 	LastShotTime = Now;
 
 	const FVector Muzzle = GetMuzzleLocation();
@@ -566,7 +563,7 @@ void AHandGun::FireFrom(EControllerHand TriggerHand)
 	FlashRemaining = FlashTime;
 	if (FireSound)
 	{
-		UGameplayStatics::PlaySoundAtLocation(this, FireSound, Muzzle, FireVolume);
+		UGameplayStatics::PlaySound2D(this, FireSound, FireVolume, FMath::FRandRange(0.94f, 1.06f)); // in your hand: no panning; slight pitch jitter
 	}
 	APlayerController* PC = GetWorld()->GetFirstPlayerController();
 	if (PC && FireHaptic)
@@ -575,7 +572,7 @@ void AHandGun::FireFrom(EControllerHand TriggerHand)
 	}
 	SpawnTracer(Muzzle, End);
 	OnShot.Broadcast(Muzzle, End);
-	if (!bFreeFire && Ammo <= 0)
+	if (Ammo <= 0)
 	{
 		Reload(); // last round gone: reload straight away
 	}

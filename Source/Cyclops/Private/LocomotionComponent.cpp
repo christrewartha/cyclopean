@@ -13,6 +13,8 @@
 #include "GameFramework/PlayerController.h"
 #include "InputAction.h"
 #include "InputMappingContext.h"
+#include "Kismet/GameplayStatics.h"
+#include "Sound/SoundBase.h"
 #include "UObject/ConstructorHelpers.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogLocomotion, Log, All); // "log LogLocomotion Verbose" (or VeryVerbose) to trace input/moves
@@ -24,6 +26,7 @@ namespace
 	constexpr float BodyHalfHeight = 60.f;
 	constexpr float MaxStepDown = 60.f;      // lowest floor change accepted in one move (stepping off a kerb)
 	constexpr float MinFloorNormalZ = 0.7f; // ~45 degree slopes
+	constexpr float MaxAirTime = 3.f;        // safety: a jump that never finds a floor lands on whatever is below
 	constexpr float WallSkin = 0.5f;        // gap left between the body and a wall after a blocked move / push-out
 	constexpr int32 MaxPushIterations = 4;  // corners need one pass per wall
 
@@ -44,10 +47,30 @@ ULocomotionComponent::ULocomotionComponent()
 	static ConstructorHelpers::FObjectFinder<UInputMappingContext> Template(TEXT("/Game/XRFramework/Input/IMC_Default.IMC_Default"));
 	static ConstructorHelpers::FObjectFinder<UInputAction> Move(TEXT("/Game/Cyclops/Input/IA_LocoMove.IA_LocoMove"));
 	static ConstructorHelpers::FObjectFinder<UInputAction> Turn(TEXT("/Game/Cyclops/Input/IA_LocoTurn.IA_LocoTurn"));
+	static ConstructorHelpers::FObjectFinder<UInputAction> Sprint(TEXT("/Game/Cyclops/Input/IA_Sprint.IA_Sprint"));
+	static ConstructorHelpers::FObjectFinder<UInputAction> JumpButton(TEXT("/Game/Cyclops/Input/IA_Jump.IA_Jump"));
 	LocomotionContext = Context.Object;
 	SuppressedContext = Template.Object;
 	MoveAction = Move.Object;
 	TurnAction = Turn.Object;
+	SprintAction = Sprint.Object;
+	JumpAction = JumpButton.Object;
+
+	static ConstructorHelpers::FObjectFinder<USoundBase> Step1(TEXT("/Game/Cyclops/Audio/SW_Footstep_01.SW_Footstep_01"));
+	static ConstructorHelpers::FObjectFinder<USoundBase> Step2(TEXT("/Game/Cyclops/Audio/SW_Footstep_02.SW_Footstep_02"));
+	static ConstructorHelpers::FObjectFinder<USoundBase> Step3(TEXT("/Game/Cyclops/Audio/SW_Footstep_03.SW_Footstep_03"));
+	static ConstructorHelpers::FObjectFinder<USoundBase> Step4(TEXT("/Game/Cyclops/Audio/SW_Footstep_04.SW_Footstep_04"));
+	static ConstructorHelpers::FObjectFinder<USoundBase> JumpEffort(TEXT("/Game/Cyclops/Audio/SW_JumpEffort.SW_JumpEffort"));
+	static ConstructorHelpers::FObjectFinder<USoundBase> Landing(TEXT("/Game/Cyclops/Audio/SW_Land.SW_Land"));
+	JumpSound = JumpEffort.Object;
+	LandSound = Landing.Object;
+	for (USoundBase* Step : { Step1.Object, Step2.Object, Step3.Object, Step4.Object })
+	{
+		if (Step)
+		{
+			SprintFootstepSounds.Add(Step);
+		}
+	}
 }
 
 UEnhancedInputLocalPlayerSubsystem* ULocomotionComponent::GetInputSubsystem() const
@@ -138,6 +161,11 @@ void ULocomotionComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
 
 	if (bMovementEnabled && MoveAction)
 	{
+		// Sprint: click the stick while moving; it lasts until the stick is let go.
+		if (SprintAction && PlayerInput->GetActionValue(SprintAction).Get<bool>())
+		{
+			bSprinting = true;
+		}
 		FVector2D Stick = PlayerInput->GetActionValue(MoveAction).Get<FVector2D>();
 		const float Magnitude = Stick.Size();
 		UE_LOG(LogLocomotion, VeryVerbose, TEXT("Move stick (%.2f, %.2f) enabled=%d"), Stick.X, Stick.Y, bMovementEnabled);
@@ -145,9 +173,115 @@ void ULocomotionComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
 		{
 			// Rescale so movement starts from zero at the deadzone edge, capped at full speed.
 			Stick *= FMath::Min(1.f, (Magnitude - StickDeadzone) / (1.f - StickDeadzone)) / Magnitude;
-			Walk(Stick, DeltaTime);
+			Walk(Stick, DeltaTime, bSprinting ? SprintSpeed : MoveSpeed);
+			if (bSprinting && !bAirborne && SprintFootstepSounds.Num())
+			{
+				StrideDistance += SprintSpeed * Stick.Size() * DeltaTime;
+				if (StrideDistance >= SprintStride)
+				{
+					StrideDistance = 0.f;
+					// Never the same sample twice in a row.
+					int32 Pick = FMath::RandRange(0, SprintFootstepSounds.Num() - 1);
+					if (Pick == LastFootstep && SprintFootstepSounds.Num() > 1)
+					{
+						Pick = (Pick + 1) % SprintFootstepSounds.Num();
+					}
+					LastFootstep = Pick;
+					UGameplayStatics::PlaySound2D(this, SprintFootstepSounds[Pick], FootstepVolume, FMath::FRandRange(0.92f, 1.08f));
+				}
+			}
 		}
+		else
+		{
+			bSprinting = false;
+		}
+
+		const bool bJumpDown = JumpAction && PlayerInput->GetActionValue(JumpAction).Get<bool>();
+		if (bJumpDown && !bJumpHeld)
+		{
+			Jump();
+		}
+		bJumpHeld = bJumpDown;
 	}
+	else
+	{
+		bSprinting = false;
+	}
+	UpdateJump(DeltaTime); // even with movement off (paused mid-jump): come back down
+}
+
+void ULocomotionComponent::Jump()
+{
+	if (!bMovementEnabled || bAirborne)
+	{
+		return;
+	}
+	bAirborne = true;
+	VerticalSpeed = JumpSpeed;
+	AirTime = 0.f;
+	if (JumpSound)
+	{
+		UGameplayStatics::PlaySound2D(this, JumpSound, 0.6f, FMath::FRandRange(0.95f, 1.05f));
+	}
+}
+
+void ULocomotionComponent::UpdateJump(float DeltaTime)
+{
+	AActor* Pawn = GetOwner();
+	FVector Head;
+	FRotator HeadRotation;
+	if (!bAirborne || !Pawn || !GetHead(Head, HeadRotation))
+	{
+		return;
+	}
+	// Small fixed steps so a long frame (hitch) still gives the same arc instead of flipping straight to falling.
+	constexpr float MaxStep = 1.f / 60.f;
+	for (float Remaining = DeltaTime; Remaining > 0.f && bAirborne; Remaining -= MaxStep)
+	{
+		const float Step = FMath::Min(Remaining, MaxStep);
+		AirTime += Step;
+		const float StartSpeed = VerticalSpeed;
+		VerticalSpeed -= JumpGravity * Step;
+		const float Rise = 0.5f * (StartSpeed + VerticalSpeed) * Step;
+		const float FeetZ = Pawn->GetActorLocation().Z;
+		if (VerticalSpeed <= 0.f)
+		{
+			// Falling: land on the first floor between a step above the feet (a ledge jumped up onto) and where the
+			// feet would be after this step. After MaxAirTime, land on whatever is below at all.
+			float FloorZ;
+			const float BottomZ = AirTime > MaxAirTime ? FeetZ - 100000.f : FeetZ + Rise - 1.f;
+			if (TraceFloor(Head, FeetZ + StepHeight, BottomZ, FloorZ))
+			{
+				Pawn->AddActorWorldOffset(FVector(0.0, 0.0, FloorZ - FeetZ));
+				if (LandSound && AirTime > 0.15f) // not for tiny drops (a kerb)
+				{
+					// A normal jump lands at ~500 cm/s; a drop off a roof is faster and louder.
+					const float Volume = FMath::GetMappedRangeValueClamped(FVector2D(200.f, 900.f), FVector2D(0.3f, 0.9f), -VerticalSpeed);
+					UGameplayStatics::PlaySound2D(this, LandSound, Volume, FMath::FRandRange(0.94f, 1.04f));
+				}
+				bAirborne = false;
+				VerticalSpeed = 0.f;
+				break;
+			}
+		}
+		Pawn->AddActorWorldOffset(FVector(0.0, 0.0, Rise));
+	}
+	LastPawnZ = Pawn->GetActorLocation().Z;
+}
+
+bool ULocomotionComponent::TraceFloor(const FVector& Point, float TopZ, float BottomZ, float& OutFloorZ) const
+{
+	// Same rules as FindFloor: ignore whatever the trace starts inside, only accept walkable slopes.
+	FHitResult Hit;
+	FCollisionQueryParams Params = MakeQueryParams(SCENE_QUERY_STAT_NAME_ONLY(LocomotionLanding));
+	Params.bFindInitialOverlaps = false;
+	if (GetWorld()->LineTraceSingleByObjectType(Hit, FVector(Point.X, Point.Y, TopZ), FVector(Point.X, Point.Y, BottomZ), BlockingObjects(), Params)
+		&& !Hit.bStartPenetrating && Hit.ImpactNormal.Z >= MinFloorNormalZ)
+	{
+		OutFloorZ = Hit.ImpactPoint.Z;
+		return true;
+	}
+	return false;
 }
 
 FCollisionQueryParams ULocomotionComponent::MakeQueryParams(const FName Stat) const
@@ -188,7 +322,7 @@ bool ULocomotionComponent::FindFloor(const FVector& Point, float CurrentFloorZ, 
 	return false;
 }
 
-void ULocomotionComponent::Walk(const FVector2D& Stick, float DeltaTime)
+void ULocomotionComponent::Walk(const FVector2D& Stick, float DeltaTime, float Speed)
 {
 	AActor* Pawn = GetOwner();
 	FVector Head;
@@ -200,7 +334,7 @@ void ULocomotionComponent::Walk(const FVector2D& Stick, float DeltaTime)
 
 	// Stick Y = forward, X = right, relative to where the head faces (flattened).
 	const FRotator Yaw(0.f, HeadRotation.Yaw, 0.f);
-	const FVector Desired = (Yaw.Vector() * Stick.Y + FRotationMatrix(Yaw).GetUnitAxis(EAxis::Y) * Stick.X) * MoveSpeed * DeltaTime;
+	const FVector Desired = (Yaw.Vector() * Stick.Y + FRotationMatrix(Yaw).GetUnitAxis(EAxis::Y) * Stick.X) * Speed * DeltaTime;
 
 	// The play-space origin is the floor the player stands on. (Tracing down from the head instead picks up car
 	// roofs, the player's own hands, etc. and then teleports them up or under the ground.)
@@ -248,10 +382,30 @@ void ULocomotionComponent::Walk(const FVector2D& Stick, float DeltaTime)
 		}
 	}
 
+	// In the air: just carry on sideways; UpdateJump brings us down onto whatever floor is there.
+	if (bAirborne)
+	{
+		Pawn->AddActorWorldOffset(FVector(Moved.X, Moved.Y, 0.0));
+		LastPawnZ = Pawn->GetActorLocation().Z;
+		return;
+	}
+
 	// Follow the ground (ramps, steps); no ground = don't walk off the edge.
 	float NewFloorZ;
 	if (!FindFloor(Head + Moved, FloorZ, NewFloorZ))
 	{
+		// A drop bigger than a step (off a wall-walk, a crate, a tower): step off and fall onto the ground below.
+		float LowerFloorZ;
+		if (TraceFloor(Head + Moved, FloorZ - MaxStepDown, FloorZ - 2000.f, LowerFloorZ))
+		{
+			Pawn->AddActorWorldOffset(FVector(Moved.X, Moved.Y, 0.0));
+			LastPawnZ = Pawn->GetActorLocation().Z;
+			bAirborne = true;
+			VerticalSpeed = 0.f;
+			AirTime = 0.f;
+			return;
+		}
+		// No ground at all (the edge of the world): don't walk off.
 		UE_LOG(LogLocomotion, Verbose, TEXT("Blocked: no floor within a step at (%.0f, %.0f) around z=%.0f"), Head.X + Moved.X, Head.Y + Moved.Y, FloorZ);
 		return;
 	}

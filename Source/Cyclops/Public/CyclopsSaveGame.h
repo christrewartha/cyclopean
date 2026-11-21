@@ -47,6 +47,9 @@ public:
 	/** Last versus room code typed (offered again next time). */
 	UPROPERTY() FString LastRoom;
 
-	/** Last weapon chosen on a level that offers the hand gun (true = gun, false = optic blast). */
-	UPROPERTY() bool bPreferGun = false;
+	/** OPTIONS > WEAPON (true = gun, false = optic blast). The gun is the default. */
+	UPROPERTY() bool bPreferGun = true;
+
+	/** Bumped when a default changes and old saves need migrating (see LoadOrCreate). */
+	UPROPERTY() int32 SaveVersion = 0; // 0 = written before versions existed (the field is missing from old saves)
 };

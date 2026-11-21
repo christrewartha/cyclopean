@@ -20,6 +20,8 @@ struct FCollisionQueryParams;
  * While active, the template's own mapping context (teleport + left-stick snap turn) is swapped out for
  * IMC_Locomotion, and restored when the component is removed (the input subsystem survives level travel).
  */
+class USoundBase;
+
 UCLASS(ClassGroup = (Cyclops), meta = (BlueprintSpawnableComponent))
 class CYCLOPS_API ULocomotionComponent : public UActorComponent
 {
@@ -33,6 +35,46 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Locomotion", meta = (Units = "cm/s"))
 	float MoveSpeed = 220.f;
+
+	/** Speed while sprinting: click the move stick; sprint ends when the stick is let go. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Locomotion", meta = (Units = "cm/s"))
+	float SprintSpeed = 400.f;
+
+	/** Take-off speed of a jump (with JumpGravity: ~85 cm high, ~0.7 s in the air - clears an 80 cm crate). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Locomotion|Jump", meta = (Units = "cm/s"))
+	float JumpSpeed = 500.f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Locomotion|Jump", meta = (ClampMin = "100"))  // cm/s^2
+	float JumpGravity = 1470.f;
+
+	/** Played every SprintStride while sprinting on the ground (one picked at random; others hear theirs via ARemotePlayer). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Locomotion|Footsteps")
+	TArray<TObjectPtr<USoundBase>> SprintFootstepSounds;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Locomotion|Footsteps", meta = (Units = "cm"))
+	float SprintStride = 130.f;
+
+	/** Take-off: an exhaled effort and a push-off scuff. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Locomotion|Footsteps")
+	TObjectPtr<USoundBase> JumpSound;
+
+	/** Touch-down after a jump or a drop; louder the faster you come down. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Locomotion|Footsteps")
+	TObjectPtr<USoundBase> LandSound;
+
+	/** Your own steps are quieter than other players' (you know you're running; it shouldn't drown them out). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Locomotion|Footsteps", meta = (ClampMin = "0"))
+	float FootstepVolume = 0.35f;
+
+	UFUNCTION(BlueprintPure, Category = "Locomotion")
+	bool IsSprinting() const { return bSprinting; }
+
+	UFUNCTION(BlueprintPure, Category = "Locomotion")
+	bool IsAirborne() const { return bAirborne; }
+
+	/** Starts a jump if standing on the ground and movement is enabled (the jump button calls this). */
+	UFUNCTION(BlueprintCallable, Category = "Locomotion")
+	void Jump();
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Locomotion", meta = (ClampMin = "0", ClampMax = "0.9"))
 	float StickDeadzone = 0.2f;
@@ -65,6 +107,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Locomotion|Input")
 	TObjectPtr<UInputAction> TurnAction;
 
+	/** Left stick click. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Locomotion|Input")
+	TObjectPtr<UInputAction> SprintAction;
+
+	/** A. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Locomotion|Input")
+	TObjectPtr<UInputAction> JumpAction;
+
 protected:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
@@ -73,7 +123,11 @@ protected:
 private:
 	class UEnhancedInputLocalPlayerSubsystem* GetInputSubsystem() const;
 	bool GetHead(FVector& OutLocation, FRotator& OutRotation) const;
-	void Walk(const FVector2D& Stick, float DeltaTime);
+	void Walk(const FVector2D& Stick, float DeltaTime, float Speed);
+	/** Rises and falls during a jump; lands on the first walkable floor under the head. */
+	void UpdateJump(float DeltaTime);
+	/** Walkable floor under Point between TopZ and BottomZ (straight down). */
+	bool TraceFloor(const FVector& Point, float TopZ, float BottomZ, float& OutFloorZ) const;
 	void SnapTurn(float Direction);
 	/** Shifts the play space so the body capsule under the head isn't inside any wall (room-scale leaning/walking). */
 	void PushOutOfWalls();
@@ -92,4 +146,11 @@ private:
 	bool bHasLastPawnZ = false;
 	bool bTurnLatched = false;
 	bool bContextsSwapped = false;
+	bool bSprinting = false;
+	bool bAirborne = false;
+	bool bJumpHeld = false;
+	float VerticalSpeed = 0.f;
+	float AirTime = 0.f;
+	float StrideDistance = 0.f;
+	int32 LastFootstep = -1;
 };
