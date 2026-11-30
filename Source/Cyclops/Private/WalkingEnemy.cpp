@@ -144,6 +144,13 @@ void AWalkingEnemy::BeginPlay()
 {
 	Super::BeginPlay();
 	ApplyMeshesAndMaterials();
+	if (bPuppet)
+	{
+		// Placed directly from the host's snapshots: no walking physics, no avoidance.
+		GetCharacterMovement()->bUseRVOAvoidance = false;
+		GetCharacterMovement()->DisableMovement();
+		GetCharacterMovement()->SetComponentTickEnabled(false);
+	}
 	Health = MaxHealth;
 	State = EWalkingEnemyState::Emerging;
 	StateTime = 0.f;
@@ -172,8 +179,12 @@ void AWalkingEnemy::InitEnemy(AEnemySpawner* InSpawner, float InSpeed)
 	DetourTimer = 0.f;
 }
 
-bool AWalkingEnemy::GetPlayerHead(FVector& OutLocation) const
+bool AWalkingEnemy::GetTargetHead(FVector& OutLocation, float& OutViewYaw) const
 {
+	if (const AEnemySpawner* OwningSpawner = Spawner.Get())
+	{
+		return OwningSpawner->GetEnemyTarget(GetActorLocation(), OutLocation, OutViewYaw);
+	}
 	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
 	const APlayerCameraManager* Camera = PC ? PC->PlayerCameraManager.Get() : nullptr;
 	if (!Camera)
@@ -181,7 +192,111 @@ bool AWalkingEnemy::GetPlayerHead(FVector& OutLocation) const
 		return false;
 	}
 	OutLocation = Camera->GetCameraLocation();
+	OutViewYaw = Camera->GetCameraRotation().Yaw;
 	return true;
+}
+
+// ---- Co-op puppet ----
+
+void AWalkingEnemy::MakePuppet()
+{
+	bPuppet = true;
+	AutoPossessAI = EAutoPossessAI::Disabled; // no AI controller: the host's copy does the thinking
+}
+
+uint8 AWalkingEnemy::GetNetAction() const
+{
+	return State == EWalkingEnemyState::Attacking ? 1 : State == EWalkingEnemyState::Throwing ? 2 : 0;
+}
+
+void AWalkingEnemy::SetPuppetPose(const FVector& Location, float Yaw, uint8 Action)
+{
+	if (!bPuppet || State == EWalkingEnemyState::Dead)
+	{
+		return;
+	}
+	if (Action != PuppetAction)
+	{
+		// The same warnings the host's enemy gives: the snarl as it strikes, the rock and howl as it winds up.
+		if (Action == 1 && AttackSound)
+		{
+			UGameplayStatics::PlaySoundAtLocation(this, AttackSound, Head->GetComponentLocation(), 1.f, FMath::FRandRange(0.9f, 1.1f));
+		}
+		HeldRock->SetVisibility(Action == 2);
+		if (Action == 2 && ChargeSound)
+		{
+			VoiceAudio->SetSound(ChargeSound);
+			VoiceAudio->SetPitchMultiplier(1.f);
+			VoiceAudio->Play();
+		}
+		else if (PuppetAction == 2)
+		{
+			VoiceAudio->Stop();
+			ArmPivots[1]->SetRelativeRotation(FRotator(50.f, 0.f, 0.f)); // follow-through
+		}
+		PuppetAction = Action;
+		StateTime = State == EWalkingEnemyState::Emerging ? StateTime : 0.f;
+	}
+	SetActorLocationAndRotation(Location, FRotator(0.f, Yaw, 0.f));
+}
+
+void AWalkingEnemy::TickPuppet(float DeltaSeconds)
+{
+	const FVector Location = GetActorLocation();
+	if (bHasPuppetPose && DeltaSeconds > 0.f)
+	{
+		// Speed from how far the pose moved this frame, smoothed (snapshots interpolate, but not perfectly evenly).
+		const float Instant = FVector::Dist2D(Location, PuppetLastLocation) / DeltaSeconds;
+		PuppetSpeed = FMath::FInterpTo(PuppetSpeed, FMath::Min(Instant, 600.f), DeltaSeconds, 8.f);
+	}
+	PuppetLastLocation = Location;
+	bHasPuppetPose = true;
+
+	if (State == EWalkingEnemyState::Emerging)
+	{
+		const float Alpha = FMath::Clamp(StateTime / EmergeTime, 0.f, 1.f);
+		VisualRoot->SetRelativeScale3D(FVector(FMath::InterpEaseOut(0.05f, 1.f, Alpha, 3.f)));
+		if (Alpha >= 1.f)
+		{
+			State = EWalkingEnemyState::Walking;
+			StateTime = 0.f;
+		}
+		return;
+	}
+
+	switch (PuppetAction)
+	{
+	case 1: // striking: arms up, flashing
+	{
+		const float Alpha = FMath::Clamp(StateTime / AttackWindup, 0.f, 1.f);
+		for (USceneComponent* Pivot : ArmPivots)
+		{
+			Pivot->SetRelativeRotation(FRotator(WindupArmPitch * Alpha, 0.f, 0.f));
+		}
+		SetFlash(FMath::Max(Flash, 0.5f * Alpha * (0.5f + 0.5f * FMath::Sin(StateTime * 30.f))));
+		break;
+	}
+	case 2: // winding up a throw (same look as TickThrow)
+	{
+		const float Alpha = FMath::Clamp(StateTime / ThrowWindup, 0.f, 1.f);
+		ArmPivots[1]->SetRelativeRotation(FRotator(-160.f * FMath::InterpEaseOut(0.f, 1.f, Alpha, 2.f), 0.f, 0.f));
+		ArmPivots[0]->SetRelativeRotation(FRotator(35.f * Alpha, 0.f, 0.f));
+		HeldRock->SetRelativeScale3D(FVector(0.28f * (0.6f + 0.5f * Alpha) * (1.f + 0.12f * FMath::Sin(StateTime * 30.f))));
+		SetFlash(FMath::Max(Flash, 0.3f + 0.7f * Alpha * (0.5f + 0.5f * FMath::Sin(StateTime * (8.f + 26.f * Alpha)))));
+		break;
+	}
+	default:
+		UpdateWalkCycle(DeltaSeconds, PuppetSpeed);
+		break;
+	}
+}
+
+void AWalkingEnemy::KillPuppet(const FVector& ShotDirection, bool bHeadshot)
+{
+	if (bPuppet && State != EWalkingEnemyState::Dead)
+	{
+		Die(ShotDirection, /*bOneShot*/ false, bHeadshot);
+	}
 }
 
 void AWalkingEnemy::SetFrozen(bool bInFrozen)
@@ -217,8 +332,14 @@ void AWalkingEnemy::Tick(float DeltaSeconds)
 		SetFlash(FMath::Max(0.f, Flash - DeltaSeconds * 5.f));
 	}
 
+	if (bPuppet)
+	{
+		TickPuppet(DeltaSeconds);
+		return;
+	}
+
 	FVector PlayerHead;
-	if (!GetPlayerHead(PlayerHead))
+	if (!GetTargetHead(PlayerHead, TargetViewYaw))
 	{
 		return;
 	}
@@ -285,7 +406,7 @@ void AWalkingEnemy::Tick(float DeltaSeconds)
 				}
 			}
 		}
-		UpdateWalkCycle(DeltaSeconds);
+		UpdateWalkCycle(DeltaSeconds, GetVelocity().Size2D());
 		break;
 
 	case EWalkingEnemyState::Attacking:
@@ -404,6 +525,10 @@ void AWalkingEnemy::ReleaseRock(const FVector& PlayerHead)
 	{
 		Rock->Launch(Spawner.Get(), Velocity);
 	}
+	if (AEnemySpawner* OwningSpawner = Spawner.Get())
+	{
+		OwningSpawner->NotifyRockThrown(Start, Velocity); // co-op: everyone else gets the same rock
+	}
 	if (ReleaseSound)
 	{
 		UGameplayStatics::PlaySoundAtLocation(this, ReleaseSound, Start);
@@ -439,8 +564,7 @@ FVector AWalkingEnemy::PickApproachTarget(const FVector& PlayerFeet, float Dista
 	case EWalkerStyle::Ambusher:
 	{
 		// Aim for where the player is heading (their view direction), to cut them off.
-		const APlayerController* PC = GetWorld()->GetFirstPlayerController();
-		const float ViewYaw = PC && PC->PlayerCameraManager ? PC->PlayerCameraManager->GetCameraRotation().Yaw : ToPlayer.Rotation().Yaw;
+		const float ViewYaw = TargetViewYaw;
 		const FVector Ahead = FRotator(0.f, ViewYaw, 0.f).Vector() * FMath::Min(AmbushLead, Distance * 0.5f);
 		return PlayerFeet + Ahead + Side * Drift * 0.5f;
 	}
@@ -449,9 +573,8 @@ FVector AWalkingEnemy::PickApproachTarget(const FVector& PlayerFeet, float Dista
 	}
 }
 
-void AWalkingEnemy::UpdateWalkCycle(float DeltaSeconds)
+void AWalkingEnemy::UpdateWalkCycle(float DeltaSeconds, float Speed)
 {
-	const float Speed = GetVelocity().Size2D();
 	const float Amount = FMath::Clamp(Speed / 150.f, 0.f, 1.f);
 	// One full cycle (two steps) per two strides; strides lengthen when fast so a 3 m/s walker runs, not shuffles.
 	const float Stride = StrideLength * FMath::Max(1.f, Speed / 200.f);
@@ -501,6 +624,19 @@ float AWalkingEnemy::TakeDamage(float DamageAmount, const FDamageEvent& DamageEv
 		ShotDirection = Point.ShotDirection;
 		const float FeetZ = GetActorLocation().Z - CapsuleHalfHeight;
 		bHeadshot = Point.HitInfo.bBlockingHit && Point.HitInfo.ImpactPoint.Z - FeetZ >= HeadshotHeight;
+	}
+
+	if (bPuppet)
+	{
+		// The host's enemy takes the damage (it works out the headshot from the same impact point).
+		SetFlash(1.f);
+		const bool bHasImpact = DamageEvent.IsOfType(FPointDamageEvent::ClassID) && static_cast<const FPointDamageEvent&>(DamageEvent).HitInfo.bBlockingHit;
+		const FVector Impact = bHasImpact ? FVector(static_cast<const FPointDamageEvent&>(DamageEvent).HitInfo.ImpactPoint) : GetActorLocation();
+		if (AEnemySpawner* OwningSpawner = Spawner.Get())
+		{
+			OwningSpawner->NotifyPuppetHit(this, DamageAmount, Impact, ShotDirection);
+		}
+		return DamageAmount;
 	}
 
 	const float Applied = Super::TakeDamage(DamageAmount * (bHeadshot ? HeadshotDamageMultiplier : 1.f), DamageEvent, EventInstigator, DamageCauser);
@@ -567,7 +703,8 @@ void AWalkingEnemy::Die(const FVector& ShotDirection, bool bOneShot, bool bHeads
 	}
 	SetLifeSpan(CorpseLifeSpan);
 
-	if (AEnemySpawner* OwningSpawner = Spawner.Get())
+	AEnemySpawner* OwningSpawner = Spawner.Get();
+	if (OwningSpawner && !bPuppet) // a puppet's kill is scored by the host
 	{
 		OwningSpawner->NotifyEnemyKilled(this, bOneShot, bHeadshot);
 	}

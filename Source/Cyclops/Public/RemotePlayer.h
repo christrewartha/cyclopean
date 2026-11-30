@@ -54,6 +54,9 @@ public:
 	/** They teleported (respawn): forget buffered poses so they snap to the next one instead of sliding there. */
 	void ResetPoses();
 
+	/** Co-op: teammates don't block our shots (the gun's Visibility trace passes through them). */
+	void SetShootable(bool bShootable);
+
 	virtual float TakeDamage(float DamageAmount, const FDamageEvent& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
 
 	FOnRemotePlayerShot OnShot;

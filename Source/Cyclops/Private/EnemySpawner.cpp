@@ -158,6 +158,19 @@ bool AEnemySpawner::GetPlayerHead(FVector& OutLocation) const
 	return true;
 }
 
+bool AEnemySpawner::GetEnemyTarget(const FVector& From, FVector& OutHead, float& OutViewYaw) const
+{
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	const APlayerCameraManager* Camera = PC ? PC->PlayerCameraManager.Get() : nullptr;
+	if (!Camera)
+	{
+		return false;
+	}
+	OutHead = Camera->GetCameraLocation();
+	OutViewYaw = Camera->GetCameraRotation().Yaw;
+	return true;
+}
+
 void AEnemySpawner::SetGamePaused(bool bPaused)
 {
 	if (bGamePaused == bPaused)

@@ -109,7 +109,7 @@ void UMatchSubsystem::Peek(const FString& InRoom)
 	}
 }
 
-void UMatchSubsystem::Join(const FString& InRoom, const FString& InName, EMatchTeam Team)
+void UMatchSubsystem::Join(const FString& InRoom, const FString& InName, EMatchTeam Team, const FString& InMode)
 {
 	if (IsInRoom())
 	{
@@ -119,6 +119,7 @@ void UMatchSubsystem::Join(const FString& InRoom, const FString& InName, EMatchT
 	Name = InName.Len() == 3 ? InName.ToUpper()
 		: FString::Printf(TEXT("P%02d"), static_cast<int32>(FDateTime::Now().GetTicks() / ETimespan::TicksPerMillisecond % 100));
 	LocalTeam = Team;
+	Mode = InMode;
 	bWantJoin = true;
 	if (Socket.IsValid() && Socket->IsConnected())
 	{
@@ -191,6 +192,10 @@ void UMatchSubsystem::SendJoin()
 	JoinMessage->SetStringField(TEXT("name"), Name);
 	JoinMessage->SetStringField(TEXT("team"), LocalTeam == EMatchTeam::Blue ? TEXT("blue") : TEXT("red"));
 	JoinMessage->SetNumberField(TEXT("v"), ProtocolVersion);
+	if (Mode != TEXT("versus"))
+	{
+		JoinMessage->SetStringField(TEXT("mode"), Mode); // older relays ignore it (rooms then shared with versus)
+	}
 	UE_LOG(LogMatch, Log, TEXT("Joining room %s as %s (%s)"), *Room, *Name, *TeamName(LocalTeam));
 	SendRaw(JoinMessage);
 }

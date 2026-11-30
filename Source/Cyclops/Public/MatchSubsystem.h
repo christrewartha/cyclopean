@@ -64,7 +64,8 @@ public:
 	void Peek(const FString& Room);
 
 	/** Joins Room (3 x A-Z / 0-9) as Name on Team. Uses the peek connection if there is one. */
-	void Join(const FString& Room, const FString& Name, EMatchTeam Team);
+	/** Mode keeps rooms of different game modes apart on the relay ("versus" = the original rooms, "horde" = co-op). */
+	void Join(const FString& Room, const FString& Name, EMatchTeam Team, const FString& Mode = TEXT("versus"));
 	void Leave();
 
 	/** Sends a message to everyone else in the room (dropped unless in a room). Type becomes the "t" field. */
@@ -111,6 +112,7 @@ private:
 	EMatchStatus Status = EMatchStatus::Offline;
 	FString Room;
 	FString Name;
+	FString Mode = TEXT("versus");
 	FString LastError;
 	EMatchTeam LocalTeam = EMatchTeam::Red;
 	int32 LocalId = -1;

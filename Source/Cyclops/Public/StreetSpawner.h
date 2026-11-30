@@ -67,6 +67,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Streets|Versus", meta = (Units = "cm"))
 	float VersusStartSeparation = 2500.f;
 
+	/** Stops the player walking without pausing the game (co-op: a menu is open or you're down, but the fight goes on). */
+	void SetMovementBlocked(bool bBlocked);
+
 	virtual void BeginFreeRoam(int32 Slot) override;
 	virtual void EndFreeRoam() override;
 	virtual void RespawnFreeRoam(int32 Slot, const TArray<FVector>& Enemies) override;
@@ -188,5 +191,6 @@ private:
 	FVector ExitLocation = FVector::ZeroVector;
 	bool bHasExit = false;
 	bool bFreeRoam = false;
+	bool bMovementBlocked = false;
 	TWeakObjectPtr<ULocomotionComponent> Locomotion;
 };

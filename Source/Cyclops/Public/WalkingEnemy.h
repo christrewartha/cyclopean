@@ -52,6 +52,11 @@ public:
 	virtual void InitEnemy(AEnemySpawner* InSpawner, float InSpeed) override;
 	virtual void SetFrozen(bool bInFrozen) override;
 	virtual bool IsDead() const override { return State == EWalkingEnemyState::Dead; }
+	virtual void MakePuppet() override;
+	virtual bool IsPuppet() const override { return bPuppet; }
+	virtual void SetPuppetPose(const FVector& Location, float Yaw, uint8 Action) override;
+	virtual uint8 GetNetAction() const override;
+	virtual void KillPuppet(const FVector& ShotDirection, bool bHeadshot) override;
 
 	virtual float TakeDamage(float DamageAmount, const FDamageEvent& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
 
@@ -195,8 +200,10 @@ protected:
 	virtual void Tick(float DeltaSeconds) override;
 
 private:
-	bool GetPlayerHead(FVector& OutLocation) const;
-	void UpdateWalkCycle(float DeltaSeconds);
+	/** Its target's head (the spawner decides who: the local player, or in co-op the nearest one standing). */
+	bool GetTargetHead(FVector& OutLocation, float& OutViewYaw) const;
+	void UpdateWalkCycle(float DeltaSeconds, float Speed);
+	void TickPuppet(float DeltaSeconds);
 	void Strike();
 	bool CanSeePlayer(const FVector& PlayerHead) const;
 	void StartThrow();
@@ -241,6 +248,13 @@ private:
 
 	float ThrowCooldownLeft = 0.f;
 
+	// Puppet (co-op client): pose comes from the host.
+	bool bPuppet = false;
+	uint8 PuppetAction = 0;
+	float PuppetSpeed = 0.f;
+	FVector PuppetLastLocation = FVector::ZeroVector;
+	bool bHasPuppetPose = false;
+
 	TWeakObjectPtr<AEnemySpawner> Spawner;
 	EWalkingEnemyState State = EWalkingEnemyState::Emerging;
 	bool bFrozen = false;
@@ -256,6 +270,7 @@ private:
 	float FlankSide = 1.f;    // which side a flanker comes from, x a per-walker distance scale
 	float Drift = 0.f;        // current sideways drift (cm)
 	float DetourTimer = 0.f;  // until the drift is re-rolled
+	float TargetViewYaw = 0.f; // where the target is looking (ambushers cut them off)
 	/** Where to path to this repath: the player, or a style-dependent point near them while still far away. */
 	FVector PickApproachTarget(const FVector& PlayerFeet, float Distance);
 };

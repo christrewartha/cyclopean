@@ -8,8 +8,9 @@ messages between the players in a room (one of the game clients acts as the roun
 Client -> server (text frames, one JSON object each, "t" = type):
   {"t":"peek", "room":"ABC"}                          -> {"t":"room", "room":"ABC", "red":[names], "blue":[names],
                                                           "max":4}   (allowed before joining; for the team picker)
-  {"t":"join", "room":"ABC", "name":"XYZ", "team":"red"|"blue", "v":2, "bot":false}
-                                                       room/name are 3 x A-Z/0-9, v = protocol version
+  {"t":"join", "room":"ABC", "name":"XYZ", "team":"red"|"blue", "v":2, "bot":false, "mode":"versus"|"horde"}
+                                                       room/name are 3 x A-Z/0-9, v = protocol version; mode is
+                                                       optional (versus): horde (co-op) rooms are separate
   {"t":"ping", "c":<anything>}                        -> {"t":"pong", "c":<same>}   (round-trip time, keep-alive)
   {"t":<anything else>, ...}                          relayed to everyone else in the room with "from": <sender id>
 Server -> client:
@@ -37,6 +38,7 @@ MAX_MSGS_PER_SEC = 120    # 30 Hz poses + events, with headroom
 MAX_ROOMS = 50
 MAX_PER_TEAM = 4
 TEAMS = ("red", "blue")
+MODES = ("versus", "horde")  # join "mode" (optional, default versus): each mode has its own rooms
 IDLE_TIMEOUT = 45         # seconds without any frame (clients ping every few seconds)
 CODE_RE = re.compile(r"^[A-Z0-9]{3}$")
 
@@ -152,7 +154,7 @@ def _join(conn, room, name, team, bot):
         conn.room, conn.name, conn.team, conn.bot = room, name, team, bot
         others = [p for p in data["players"].values()]
         data["players"][conn.id] = conn
-    conn.send({"t": "joined", "room": room, "id": conn.id, "team": team, "players": [p.info() for p in others]})
+    conn.send({"t": "joined", "room": room.split(":")[-1], "id": conn.id, "team": team, "players": [p.info() for p in others]})
     arrival = dict(conn.info(), t="peer")
     for p in others:
         p.send(arrival)
@@ -233,9 +235,13 @@ def handle(handler, ip):
             elif conn.room is None:
                 # Peeks, pings and then one join: nothing else before joining.
                 room, name, team = str(msg.get("room", "")), str(msg.get("name", "")), str(msg.get("team", ""))
-                if kind != "join" or not CODE_RE.match(room) or not CODE_RE.match(name) or team not in TEAMS:
+                mode = str(msg.get("mode", "versus"))
+                if kind != "join" or not CODE_RE.match(room) or not CODE_RE.match(name) or team not in TEAMS \
+                        or mode not in MODES:
                     conn.send({"t": "error", "msg": "bad join"})
                     raise Closed()
+                # Each game mode has its own rooms (versus keeps the bare code, so older clients still meet).
+                room = room if mode == "versus" else f"{mode}:{room}"
                 if msg.get("v") != PROTOCOL:
                     conn.send({"t": "error", "msg": "update the game"})
                     raise Closed()

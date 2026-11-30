@@ -303,6 +303,19 @@ void ARemotePlayer::SetPlayerName(const FString& Name)
 	NameTag->SetText(FText::FromString(Name));
 }
 
+void ARemotePlayer::SetShootable(bool bShootable)
+{
+	TArray<UStaticMeshComponent*> Meshes;
+	GetComponents(Meshes);
+	for (UStaticMeshComponent* Mesh : Meshes)
+	{
+		if (Mesh->GetCollisionEnabled() != ECollisionEnabled::NoCollision)
+		{
+			Mesh->SetCollisionResponseToChannel(ECC_Visibility, bShootable ? ECR_Block : ECR_Ignore);
+		}
+	}
+}
+
 void ARemotePlayer::SetTeam(EMatchTeam Team)
 {
 	const bool bRed = Team == EMatchTeam::Red;

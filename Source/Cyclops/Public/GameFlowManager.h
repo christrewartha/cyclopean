@@ -8,6 +8,17 @@ class AEnemySpawner;
 class AHandGun;
 class AVersusMatch;
 enum class EVersusEvent : uint8;
+class AHordeMatch;
+enum class EHordeEvent : uint8;
+
+/** Which horde panel the menu is showing (None = playing, menu hidden). */
+enum class EHordePanel : uint8
+{
+	None,
+	Menu,   // lobby (online, before the start) / pause
+	Down,   // we are down: until the next wave
+	Over,   // everyone went down: play again / leave
+};
 
 /** Which versus panel the menu is showing (None = playing, menu hidden). */
 enum class EVersusPanel : uint8
@@ -36,6 +47,7 @@ enum class EGameFlowState : uint8
 	GameOver,
 	Versus,      // online match (AVersusMatch); menu shows its status / pause
 	Exploring,   // walking around a level with no enemies (the menu, when open, is the explore pause)
+	Horde,       // co-op wave survival (AHordeMatch), alone or online
 };
 
 UENUM()
@@ -63,6 +75,11 @@ enum class EMenuButton : uint8
 	ExploreLevel, // Param = index into the level table (explore: walk around, no enemies)
 	JoinRed,
 	JoinBlue,
+	HordeMenu,    // main menu -> horde level list
+	HordeSolo,    // Param = index into the level table (horde alone)
+	HordeOnline,  // Param = index into the level table (horde online: then room code)
+	HordeStart,   // host: start / play again
+	LeaveHorde,
 };
 
 /** How a level picked from the menu is entered. */
@@ -71,6 +88,8 @@ enum class ELevelEntry : uint8
 	Solo,
 	Versus,
 	Explore,
+	HordeSolo,
+	HordeOnline,
 };
 
 /** Which menu page is up. */
@@ -81,6 +100,8 @@ enum class EMenuScreen : uint8
 	SoloLevels,
 	VersusLevels,
 	ExploreLevels,
+	HordeLevels,
+	Horde,       // a horde panel (see EHordePanel)
 	Options,
 	Name,        // initials editor
 	RoomCode,
@@ -136,6 +157,21 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "Game Flow")
 	AVersusMatch* GetVersus() const { return Versus; }
+
+	/** HORDE (co-op waves) in this level: Room empty = alone, else the online room (3 x A-Z/0-9). Gun only. */
+	UFUNCTION(BlueprintCallable, Category = "Game Flow")
+	void StartHorde(const FString& Room);
+
+	/** Leaves the horde game and returns to the title. */
+	UFUNCTION(BlueprintCallable, Category = "Game Flow")
+	void LeaveHorde();
+
+	/** Host: start the game from the lobby / play again (tests; the menu's START button). */
+	UFUNCTION(BlueprintCallable, Category = "Game Flow")
+	void RequestHordeStart();
+
+	UFUNCTION(BlueprintPure, Category = "Game Flow")
+	AHordeMatch* GetHorde() const { return Horde; }
 
 	UFUNCTION(BlueprintCallable, Category = "Game Flow")
 	void StartGame();
@@ -327,6 +363,13 @@ private:
 	void PauseVersus();
 	void ResumeVersus();
 	void HandleVersusEvent(EVersusEvent Event);
+	// Horde.
+	bool IsHordeLevel() const;
+	void ShowHordeLevels();
+	void ShowHordePanel(EHordePanel Panel, bool bReposition);
+	void PauseHorde();
+	void ResumeHorde();
+	void HandleHordeEvent(EHordeEvent Event);
 	/** Applies pause state to every optic blast in the world (energy frozen while paused). */
 	void SetBeamsPaused(bool bPaused, bool bRefill) const;
 	void ApplyMeshesAndMaterials();
@@ -405,6 +448,11 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<AVersusMatch> Versus;
 
+	UPROPERTY(Transient)
+	TObjectPtr<AHordeMatch> Horde;
+
+	EHordePanel HordePanel = EHordePanel::None;
+	bool bRoomForHorde = false;  // the room code being edited is for horde (not versus)
 	bool bEditingRoom = false;   // the initials editor is picking a versus room code
 	bool bVersusPlaced = false;  // moved to our start position (once per match)
 	EVersusPanel VersusPanel = EVersusPanel::None;

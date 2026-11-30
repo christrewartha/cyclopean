@@ -43,6 +43,11 @@ public:
 	virtual void InitEnemy(AEnemySpawner* InSpawner, float InSpeed) override;
 	virtual void SetFrozen(bool bInFrozen) override;
 	virtual bool IsDead() const override { return State == EFlyingEnemyState::Dead; }
+	virtual void MakePuppet() override { bPuppet = true; }
+	virtual bool IsPuppet() const override { return bPuppet; }
+	virtual void SetPuppetPose(const FVector& Location, float Yaw, uint8 Action) override;
+	virtual uint8 GetNetAction() const override { return 0; }
+	virtual void KillPuppet(const FVector& ShotDirection, bool bHeadshot) override;
 
 	UFUNCTION(BlueprintPure, Category = "Enemy")
 	EFlyingEnemyState GetState() const { return State; }
@@ -190,4 +195,5 @@ private:
 	float WeaveSide = 1.f;
 	FVector BasePosition = FVector::ZeroVector;
 	FVector LastLocation = FVector::ZeroVector;
+	bool bPuppet = false;
 };

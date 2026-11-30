@@ -12,6 +12,8 @@
 #include "HandGun.h"
 #include "MatchSubsystem.h"
 #include "VersusMatch.h"
+#include "HordeMatch.h"
+#include "HordeSpawner.h"
 #include "EngineUtils.h"
 #include "OpticBlastComponent.h"
 #include "EnhancedInputComponent.h"
@@ -45,6 +47,9 @@ namespace
 	constexpr float ColumnTopZ = 8.f;
 	constexpr float ColumnStep = 19.f;
 	FVector2D Column(int32 Row) { return FVector2D(0.f, ColumnTopZ - ColumnStep * Row); }
+	// The main menu has five rows: a little tighter.
+	const FVector2D MainButtonSize(84.f, 14.f);
+	FVector2D MainColumn(int32 Row) { return FVector2D(0.f, 10.f - 16.5f * Row); }
 	// Team picker: two columns (Red on the player's left), Back underneath.
 	const FVector2D TeamButtonSize(70.f, 15.f);
 	const FVector2D RedPosition(42.f, -6.f);
@@ -65,21 +70,26 @@ namespace
 		bool bSolo;
 		bool bVersus;
 		bool bExplore;
+		bool bHorde;    // co-op waves (needs an AHordeSpawner)
 	};
 	const FMenuLevel MenuLevels[] = {
-		{ TEXT("ARENA"), TEXT("/Game/Cyclops/Maps/L_Arena"), TEXT("L_Arena"), true, false, false },
-		{ TEXT("STREETS"), TEXT("/Game/Cyclops/Maps/L_Streets"), TEXT("L_Streets"), true, true, true },
-		{ TEXT("KASBAH"), TEXT("/Game/Cyclops/Maps/L_Kasbah"), TEXT("L_Kasbah"), true, true, true },
+		{ TEXT("ARENA"), TEXT("/Game/Cyclops/Maps/L_Arena"), TEXT("L_Arena"), true, false, false, false },
+		{ TEXT("STREETS"), TEXT("/Game/Cyclops/Maps/L_Streets"), TEXT("L_Streets"), true, true, true, false },
+		{ TEXT("KASBAH"), TEXT("/Game/Cyclops/Maps/L_Kasbah"), TEXT("L_Kasbah"), true, true, true, false },
+		{ TEXT("OUTPOST"), TEXT("/Game/Cyclops/Maps/L_Outpost"), TEXT("L_Outpost"), false, false, false, true },
 	};
 
 	/** URL option: arrived from another level's VERSUS menu, open the room code editor straight away. */
 	const TCHAR* VersusOption = TEXT("versus");
 	/** URL option: arrived from another level's EXPLORE menu, start exploring straight away. */
 	const TCHAR* ExploreOption = TEXT("explore");
+	/** URL options: arrived from another level's HORDE menu - start alone straight away / open the room code editor. */
+	const TCHAR* HordeOption = TEXT("horde");
+	const TCHAR* HordeOnlineOption = TEXT("hordeonline");
 
 	// Background panel.
-	const FVector PanelCentre(-3.f, 0.f, 11.f);
-	const FVector2D PanelSize(215.f, 140.f); // top edge at z 81; tall enough for a column of four buttons
+	const FVector PanelCentre(-3.f, 0.f, 6.f);
+	const FVector2D PanelSize(215.f, 150.f); // top edge at z 81; tall enough for the main menu's five buttons
 
 	// Initials / room code editor: three letter buttons (stick up/down changes the highlighted one), OK underneath.
 	const float LetterSpacing = 34.f;
@@ -428,12 +438,19 @@ void AGameFlowManager::BeginPlay()
 	const bool bStartImmediately = GetWorld()->URL.HasOption(StartOption);
 	const bool bOpenVersus = GetWorld()->URL.HasOption(VersusOption) && Spawner && Spawner->bAllowVersus;
 	const bool bExplore = GetWorld()->URL.HasOption(ExploreOption) && Spawner && Spawner->bAllowVersus; // needs free roam
-	GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(this, [this, bStartImmediately, bOpenVersus, bExplore]()
+	const bool bHordeSolo = GetWorld()->URL.HasOption(HordeOption) && IsHordeLevel();
+	const bool bHordeOnline = GetWorld()->URL.HasOption(HordeOnlineOption) && IsHordeLevel();
+	GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(this, [this, bStartImmediately, bOpenVersus, bExplore, bHordeSolo, bHordeOnline]()
 	{
-		if (bOpenVersus)
+		if (bOpenVersus || bHordeOnline)
 		{
 			ShowTitle();
+			bRoomForHorde = bHordeOnline;
 			ShowRoomEditor();
+		}
+		else if (bHordeSolo)
+		{
+			StartHorde(FString());
 		}
 		else if (bExplore)
 		{
@@ -519,7 +536,217 @@ void AGameFlowManager::ShowRoomEditor()
 	EditInitials = Save->LastRoom.Len() == 3 ? Save->LastRoom : FString(TEXT("AAA"));
 	RefreshInitialsLetters();
 	TitleText->SetText(FText::FromString(TEXT("ROOM CODE")));
-	SubtitleText->SetText(FText::FromString(TEXT("Both players pick the same code")));
+	SubtitleText->SetText(FText::FromString(bRoomForHorde ? TEXT("Everyone in your squad picks the same code") : TEXT("Both players pick the same code")));
+}
+
+// ---- Horde ----
+
+bool AGameFlowManager::IsHordeLevel() const
+{
+	return Cast<AHordeSpawner>(Spawner) != nullptr;
+}
+
+void AGameFlowManager::ShowHordeLevels()
+{
+	ClearButtons();
+	int32 Row = 0;
+	for (int32 i = 0; i < UE_ARRAY_COUNT(MenuLevels); ++i)
+	{
+		if (MenuLevels[i].bHorde)
+		{
+			ConfigureButton(Row, EMenuButton::HordeSolo, FString(MenuLevels[i].Label) + TEXT("  ALONE"), Column(Row), ColumnButtonSize, 7.5f, i);
+			++Row;
+			ConfigureButton(Row, EMenuButton::HordeOnline, FString(MenuLevels[i].Label) + TEXT("  ONLINE"), Column(Row), ColumnButtonSize, 7.5f, i);
+			++Row;
+		}
+	}
+	ConfigureButton(Row, EMenuButton::Back, TEXT("BACK"), Column(Row), ColumnButtonSize);
+	SetLeaderboardVisible(false);
+	Screen = EMenuScreen::HordeLevels;
+	ShowMenu(TEXT("HORDE"), TEXT("Hold the outpost against waves - alone, or online with up to 3 friends"), /*bReposition*/ false);
+}
+
+void AGameFlowManager::StartHorde(const FString& Room)
+{
+	const FString RoomCode = Room.ToUpper();
+	AHordeSpawner* HordeSpawner = Cast<AHordeSpawner>(Spawner);
+	if (!HordeSpawner || !GunClass)
+	{
+		return;
+	}
+	if (Horde)
+	{
+		Horde->OnEvent.RemoveAll(this);
+		Horde->Destroy();
+		Horde = nullptr;
+	}
+	State = EGameFlowState::Horde;
+	HordePanel = EHordePanel::None;
+	bEditingInitials = false;
+	bEditingRoom = false;
+	SetInitialsVisible(false);
+	SetLeaderboardVisible(false);
+	ApplyWeapon(true); // gun only (the saved preference is left alone)
+
+	FActorSpawnParameters Params;
+	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	Horde = GetWorld()->SpawnActor<AHordeMatch>(AHordeMatch::StaticClass(), FTransform::Identity, Params);
+	Horde->OnEvent.AddUObject(this, &AGameFlowManager::HandleHordeEvent);
+	const UCyclopsSaveGame* Save = UCyclopsSaveGame::LoadOrCreate();
+	const FString Name = Save->Initials.Len() == 3 ? Save->Initials : FString::Printf(TEXT("P%02d"), static_cast<int32>(FDateTime::Now().GetTicks() / ETimespan::TicksPerMillisecond % 100));
+	if (!RoomCode.IsEmpty())
+	{
+		ShowHordePanel(EHordePanel::Menu, /*bReposition*/ false); // the lobby, until the host starts
+	}
+	Horde->Begin(RoomCode, Name, HordeSpawner); // alone: starts straight away (Started hides the menu)
+	if (RoomCode.IsEmpty())
+	{
+		HideMenu();
+	}
+}
+
+void AGameFlowManager::LeaveHorde()
+{
+	if (Horde)
+	{
+		Horde->OnEvent.RemoveAll(this);
+		Horde->Destroy(); // leaves the room, clears the enemies, gives the HUD back
+		Horde = nullptr;
+	}
+	HordePanel = EHordePanel::None;
+	State = EGameFlowState::Title;
+	ApplyWeapon(IsGunAllowed() && UCyclopsSaveGame::LoadOrCreate()->bPreferGun);
+	ShowTitle();
+}
+
+void AGameFlowManager::RequestHordeStart()
+{
+	if (Horde)
+	{
+		Horde->RequestStart();
+	}
+}
+
+void AGameFlowManager::ShowHordePanel(EHordePanel Panel, bool bReposition)
+{
+	if (!Horde)
+	{
+		return;
+	}
+	HordePanel = Panel;
+	ClearButtons();
+	FString Title = TEXT("HORDE");
+	FString Subtitle;
+	const bool bHost = Horde->IsHost();
+	switch (Panel)
+	{
+	case EHordePanel::Down:
+		// No buttons (pause still opens the menu): it goes away by itself when the next wave starts.
+		Title = TEXT("DOWN");
+		Subtitle = TEXT("Your squad fights on - you're back when the next wave starts\n") + Horde->DescribeStatus();
+		break;
+	case EHordePanel::Over:
+		Title = TEXT("OVERRUN");
+		Subtitle = Horde->DescribeResult();
+		if (bHost)
+		{
+			ConfigureButton(0, EMenuButton::HordeStart, TEXT("PLAY AGAIN"), Column(0), ColumnButtonSize);
+			ConfigureButton(1, EMenuButton::LeaveHorde, TEXT("LEAVE"), Column(1), ColumnButtonSize);
+		}
+		else
+		{
+			Subtitle += TEXT("\nWaiting for the host to play again...");
+			ConfigureButton(0, EMenuButton::LeaveHorde, TEXT("LEAVE"), Column(0), ColumnButtonSize);
+		}
+		break;
+	default:
+		if (Horde->GetStage() == EHordeStage::Lobby)
+		{
+			Subtitle = Horde->DescribeStatus();
+			int32 Row = 0;
+			if (bHost && Horde->IsOnline() && Horde->GetStatus() != EMatchStatus::Error
+				&& Horde->GetStatus() != EMatchStatus::Connecting)
+			{
+				ConfigureButton(Row, EMenuButton::HordeStart, TEXT("START"), Column(Row), ColumnButtonSize);
+				++Row;
+			}
+			ConfigureButton(Row, EMenuButton::LeaveHorde, TEXT("LEAVE"), Column(Row), ColumnButtonSize);
+		}
+		else
+		{
+			Title = Horde->IsOnline() ? TEXT("HORDE") : TEXT("PAUSED");
+			Subtitle = Horde->DescribeStatus() + (Horde->IsOnline() ? TEXT("\nThe fight goes on while you're here!") : TEXT(""));
+			ConfigureButton(0, EMenuButton::Resume, TEXT("RESUME"), Column(0), ColumnButtonSize);
+			ConfigureButton(1, EMenuButton::LeaveHorde, TEXT("LEAVE"), Column(1), ColumnButtonSize);
+		}
+		break;
+	}
+	SetInitialsVisible(false);
+	SetLeaderboardVisible(false);
+	Screen = EMenuScreen::Horde;
+	ShowMenu(Title, Subtitle, bReposition);
+	Horde->SetMenuOpen(true);
+}
+
+void AGameFlowManager::PauseHorde()
+{
+	PlayUISound(PauseSound);
+	ShowHordePanel(EHordePanel::Menu, /*bReposition*/ true);
+}
+
+void AGameFlowManager::ResumeHorde()
+{
+	if (!Horde)
+	{
+		return;
+	}
+	if (Horde->IsDown() && Horde->GetStage() == EHordeStage::Fight)
+	{
+		ShowHordePanel(EHordePanel::Down, /*bReposition*/ false); // back to waiting for the next wave
+		return;
+	}
+	HideMenu(); // also brings the HUD back
+	HordePanel = EHordePanel::None;
+	Horde->SetMenuOpen(false);
+}
+
+void AGameFlowManager::HandleHordeEvent(EHordeEvent Event)
+{
+	if (!Horde || State != EGameFlowState::Horde)
+	{
+		return;
+	}
+	switch (Event)
+	{
+	case EHordeEvent::Started:
+		HordePanel = EHordePanel::None;
+		ResumeHorde();
+		PlayUISound(ConfirmSound);
+		break;
+	case EHordeEvent::Down:
+		if (Horde->IsOnline()) // alone, going down is the end: the results follow straight away
+		{
+			ShowHordePanel(EHordePanel::Down, /*bReposition*/ true);
+		}
+		break;
+	case EHordeEvent::Up:
+		if (HordePanel == EHordePanel::Down)
+		{
+			ResumeHorde();
+		}
+		break;
+	case EHordeEvent::Over:
+		ShowHordePanel(EHordePanel::Over, /*bReposition*/ true);
+		break;
+	case EHordeEvent::Status:
+		if (HordePanel != EHordePanel::None)
+		{
+			ShowHordePanel(HordePanel, /*bReposition*/ false); // refresh the text and buttons
+		}
+		break;
+	default: // wave started / cleared: the HUD and sounds say it
+		break;
+	}
 }
 
 void AGameFlowManager::ShowTeamPicker(const FString& Room)
@@ -776,6 +1003,17 @@ void AGameFlowManager::HandlePauseInput(const FInputActionValue& Value)
 			ResumeVersus();
 		}
 		break;
+	case EGameFlowState::Horde:
+		// Lobby, down and results panels stay; the pause panel toggles.
+		if (HordePanel == EHordePanel::None || HordePanel == EHordePanel::Down)
+		{
+			PauseHorde();
+		}
+		else if (HordePanel == EHordePanel::Menu && Horde && Horde->GetStage() != EHordeStage::Lobby)
+		{
+			ResumeHorde();
+		}
+		break;
 	default: break; // game over: choose from the menu
 	}
 }
@@ -796,10 +1034,11 @@ void AGameFlowManager::ShowTitle(bool bReposition)
 	SetBeamsPaused(false, /*bRefill*/ true);
 
 	ClearButtons();
-	ConfigureButton(0, EMenuButton::Solo, TEXT("SOLO"), Column(0), ColumnButtonSize);
-	ConfigureButton(1, EMenuButton::VersusMenu, TEXT("VERSUS"), Column(1), ColumnButtonSize);
-	ConfigureButton(2, EMenuButton::ExploreMenu, TEXT("EXPLORE"), Column(2), ColumnButtonSize);
-	ConfigureButton(3, EMenuButton::Options, TEXT("OPTIONS"), Column(3), ColumnButtonSize);
+	ConfigureButton(0, EMenuButton::Solo, TEXT("SOLO"), MainColumn(0), MainButtonSize);
+	ConfigureButton(1, EMenuButton::VersusMenu, TEXT("VERSUS"), MainColumn(1), MainButtonSize);
+	ConfigureButton(2, EMenuButton::HordeMenu, TEXT("HORDE"), MainColumn(2), MainButtonSize);
+	ConfigureButton(3, EMenuButton::ExploreMenu, TEXT("EXPLORE"), MainColumn(3), MainButtonSize);
+	ConfigureButton(4, EMenuButton::Options, TEXT("OPTIONS"), MainColumn(4), MainButtonSize);
 
 	const UCyclopsSaveGame* Save = UCyclopsSaveGame::LoadOrCreate();
 	FString Subtitle = GetModeName() + TEXT("      Stick to choose, A to select");
@@ -807,11 +1046,16 @@ void AGameFlowManager::ShowTitle(bool bReposition)
 	{
 		Subtitle += FString::Printf(TEXT("\nYour best here: %d"), Best);
 	}
+	// Horde has no leaderboard yet.
+	const bool bShowBoard = !IsHordeLevel();
 	SetInitialsVisible(false);
-	SetLeaderboardVisible(true);
+	SetLeaderboardVisible(bShowBoard);
 	Screen = EMenuScreen::Main;
 	ShowMenu(TEXT("CYCLOPS"), Subtitle, bReposition);
-	FetchLeaderboard();
+	if (bShowBoard)
+	{
+		FetchLeaderboard();
+	}
 }
 
 void AGameFlowManager::ShowSoloLevels()
@@ -890,16 +1134,27 @@ void AGameFlowManager::GoToLevel(int32 LevelIndex, ELevelEntry Entry)
 	const bool bHere = GetWorld()->GetOutermost()->GetName().EndsWith(Level.MapName);
 	if (bHere)
 	{
+		bRoomForHorde = Entry == ELevelEntry::HordeOnline;
 		switch (Entry)
 		{
-		case ELevelEntry::Solo:    StartGame(); break;
-		case ELevelEntry::Versus:  ShowRoomEditor(); break;
-		case ELevelEntry::Explore: StartExplore(); break;
+		case ELevelEntry::Solo:        StartGame(); break;
+		case ELevelEntry::Versus:      ShowRoomEditor(); break;
+		case ELevelEntry::Explore:     StartExplore(); break;
+		case ELevelEntry::HordeSolo:   StartHorde(FString()); break;
+		case ELevelEntry::HordeOnline: ShowRoomEditor(); break;
 		}
 		return;
 	}
 	HideMenu();
-	const TCHAR* Option = Entry == ELevelEntry::Versus ? VersusOption : Entry == ELevelEntry::Explore ? ExploreOption : StartOption;
+	const TCHAR* Option = StartOption;
+	switch (Entry)
+	{
+	case ELevelEntry::Versus:      Option = VersusOption; break;
+	case ELevelEntry::Explore:     Option = ExploreOption; break;
+	case ELevelEntry::HordeSolo:   Option = HordeOption; break;
+	case ELevelEntry::HordeOnline: Option = HordeOnlineOption; break;
+	default: break;
+	}
 	UGameplayStatics::OpenLevel(this, FName(Level.Path), /*bAbsolute*/ true, Option);
 }
 
@@ -1455,8 +1710,14 @@ void AGameFlowManager::PressButton(EMenuButton Action, int32 Param)
 		StartGame();
 		break;
 	case EMenuButton::Resume:
-		State == EGameFlowState::Versus ? ResumeVersus() : State == EGameFlowState::Exploring ? ResumeExplore() : ResumeGame();
+		State == EGameFlowState::Versus ? ResumeVersus() : State == EGameFlowState::Exploring ? ResumeExplore()
+			: State == EGameFlowState::Horde ? ResumeHorde() : ResumeGame();
 		break;
+	case EMenuButton::HordeMenu:   ShowHordeLevels(); break;
+	case EMenuButton::HordeSolo:   GoToLevel(Param, ELevelEntry::HordeSolo); break;
+	case EMenuButton::HordeOnline: GoToLevel(Param, ELevelEntry::HordeOnline); break;
+	case EMenuButton::HordeStart:  RequestHordeStart(); break;
+	case EMenuButton::LeaveHorde:  LeaveHorde(); break;
 	case EMenuButton::Solo:       ShowSoloLevels(); break;
 	case EMenuButton::VersusMenu: ShowVersusLevels(); break;
 	case EMenuButton::Options:    ShowOptions(); break;
@@ -1490,7 +1751,14 @@ void AGameFlowManager::PressButton(EMenuButton Action, int32 Param)
 			SetInitialsVisible(false);
 			Save->LastRoom = EditInitials;
 			Save->Save();
-			ShowTeamPicker(EditInitials);
+			if (bRoomForHorde)
+			{
+				StartHorde(EditInitials); // co-op: everyone on one side, no team to pick
+			}
+			else
+			{
+				ShowTeamPicker(EditInitials);
+			}
 			break;
 		}
 		Save->Initials = EditInitials;
@@ -1629,6 +1897,7 @@ void AGameFlowManager::MenuBack()
 	case EMenuScreen::SoloLevels:
 	case EMenuScreen::VersusLevels:
 	case EMenuScreen::ExploreLevels:
+	case EMenuScreen::HordeLevels:
 	case EMenuScreen::Options:
 		ShowTitle(/*bReposition*/ false);
 		break;
@@ -1637,7 +1906,13 @@ void AGameFlowManager::MenuBack()
 		break;
 	case EMenuScreen::RoomCode:
 		bEditingRoom = false;
-		ShowVersusLevels();
+		bRoomForHorde ? ShowHordeLevels() : ShowVersusLevels();
+		break;
+	case EMenuScreen::Horde:
+		if (HordePanel == EHordePanel::Menu && Horde && Horde->GetStage() != EHordeStage::Lobby)
+		{
+			ResumeHorde();
+		}
 		break;
 	case EMenuScreen::Teams:
 		if (UMatchSubsystem* Match = GetGameInstance() ? GetGameInstance()->GetSubsystem<UMatchSubsystem>() : nullptr)

@@ -66,8 +66,21 @@ public:
 	void SetHudOverride(bool bOverride, const FString& Left = FString(), const FString& Right = FString(), bool bWarn = false);
 
 	/** bOneShot: killed by a single hit (the opening burst) - earns the accuracy bonus. bHeadshot: the killing hit was a headshot. */
-	void NotifyEnemyKilled(AActor* Enemy, bool bOneShot, bool bHeadshot = false);
-	void NotifyEnemyReachedPlayer(AActor* Enemy);
+	virtual void NotifyEnemyKilled(AActor* Enemy, bool bOneShot, bool bHeadshot = false);
+	/** An enemy (or a thrown rock) reached a player. Rocks only ever report the local player. */
+	virtual void NotifyEnemyReachedPlayer(AActor* Enemy);
+
+	/**
+	 * Who an enemy at From goes for: the head position and view yaw of its target. Default: the local player.
+	 * Co-op (AHordeSpawner): the nearest player still standing, local or remote. False = nobody to go for.
+	 */
+	virtual bool GetEnemyTarget(const FVector& From, FVector& OutHead, float& OutViewYaw) const;
+
+	/** Co-op: the local player shot a puppet (ICyclopsEnemy::MakePuppet). ImpactPoint is in world space. */
+	virtual void NotifyPuppetHit(AActor* Enemy, float Damage, const FVector& ImpactPoint, const FVector& ShotDirection) {}
+
+	/** A (real) thrower let go of a rock. */
+	virtual void NotifyRockThrown(const FVector& Start, const FVector& Velocity) {}
 
 	UFUNCTION(BlueprintPure, Category = "Spawner")
 	bool IsRunActive() const { return bRunActive; }

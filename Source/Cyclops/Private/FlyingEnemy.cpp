@@ -135,6 +135,11 @@ void AFlyingEnemy::BeginPlay()
 
 bool AFlyingEnemy::GetHeadLocation(FVector& OutLocation) const
 {
+	if (const AEnemySpawner* OwningSpawner = Spawner.Get())
+	{
+		float ViewYaw = 0.f;
+		return OwningSpawner->GetEnemyTarget(GetActorLocation(), OutLocation, ViewYaw);
+	}
 	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
 	const APlayerCameraManager* Camera = PC ? PC->PlayerCameraManager.Get() : nullptr;
 	if (!Camera)
@@ -155,6 +160,22 @@ void AFlyingEnemy::Tick(float DeltaSeconds)
 	}
 
 	StateTime += DeltaSeconds;
+
+	if (bPuppet)
+	{
+		// Pose from the host (SetPuppetPose); just grow in on appearing and flap.
+		if (State == EFlyingEnemyState::Appearing)
+		{
+			const float Alpha = FMath::Clamp(StateTime / FMath::Max(AppearTime, UE_KINDA_SMALL_NUMBER), 0.f, 1.f);
+			SetActorScale3D(FVector(FMath::Max(0.01f, FMath::SmoothStep(0.f, 1.f, Alpha))));
+			if (Alpha >= 1.f)
+			{
+				State = EFlyingEnemyState::Attacking;
+			}
+		}
+		TickLook(DeltaSeconds);
+		return;
+	}
 
 	FVector Head;
 	if (GetHeadLocation(Head))
@@ -267,6 +288,25 @@ float AFlyingEnemy::TakeDamage(float DamageAmount, const FDamageEvent& DamageEve
 		return 0.f;
 	}
 
+	if (bPuppet)
+	{
+		// The host's bat takes the damage.
+		SetFlash(1.f);
+		FVector Impact = GetActorLocation();
+		FVector Direction = -GetActorForwardVector();
+		if (DamageEvent.IsOfType(FPointDamageEvent::ClassID))
+		{
+			const FPointDamageEvent& Point = static_cast<const FPointDamageEvent&>(DamageEvent);
+			Direction = Point.ShotDirection;
+			Impact = Point.HitInfo.bBlockingHit ? FVector(Point.HitInfo.ImpactPoint) : Impact;
+		}
+		if (AEnemySpawner* OwningSpawner = Spawner.Get())
+		{
+			OwningSpawner->NotifyPuppetHit(this, DamageAmount, Impact, Direction);
+		}
+		return DamageAmount;
+	}
+
 	const float Applied = Super::TakeDamage(DamageAmount, DamageEvent, EventInstigator, DamageCauser);
 	Health -= Applied;
 	SetFlash(1.f);
@@ -320,9 +360,31 @@ void AFlyingEnemy::Die(const FVector& ShotDirection, bool bOneShot)
 
 	SetLifeSpan(CorpseLifeSpan);
 
-	if (AEnemySpawner* OwningSpawner = Spawner.Get())
+	AEnemySpawner* OwningSpawner = Spawner.Get();
+	if (OwningSpawner && !bPuppet) // a puppet's kill is scored by the host
 	{
 		OwningSpawner->NotifyEnemyKilled(this, bOneShot);
+	}
+}
+
+void AFlyingEnemy::SetPuppetPose(const FVector& Location, float Yaw, uint8 Action)
+{
+	if (!bPuppet || State == EFlyingEnemyState::Dead)
+	{
+		return;
+	}
+	// Face the way it's flying (pitch included); hovering in place it keeps its yaw.
+	const FVector Move = Location - GetActorLocation();
+	const FRotator Facing = Move.SizeSquared() > 0.25 ? Move.Rotation() : FRotator(0.f, Yaw, 0.f);
+	const float DeltaSeconds = GetWorld()->GetDeltaSeconds();
+	SetActorLocationAndRotation(Location, FMath::RInterpTo(GetActorRotation(), Facing, DeltaSeconds, 6.f));
+}
+
+void AFlyingEnemy::KillPuppet(const FVector& ShotDirection, bool bHeadshot)
+{
+	if (bPuppet && State != EFlyingEnemyState::Dead)
+	{
+		Die(ShotDirection, /*bOneShot*/ false);
 	}
 }
 

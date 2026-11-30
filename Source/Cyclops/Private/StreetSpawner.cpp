@@ -1,5 +1,6 @@
 #include "StreetSpawner.h"
 
+#include "Camera/CameraComponent.h"
 #include "Camera/PlayerCameraManager.h"
 #include "CollisionQueryParams.h"
 #include "Engine/World.h"
@@ -323,8 +324,14 @@ void AStreetSpawner::UpdateLocomotion()
 {
 	if (ULocomotionComponent* Component = Locomotion.Get())
 	{
-		Component->SetMovementEnabled((bRunActive || bFreeRoam) && !bGamePaused);
+		Component->SetMovementEnabled((bRunActive || bFreeRoam) && !bGamePaused && !bMovementBlocked);
 	}
+}
+
+void AStreetSpawner::SetMovementBlocked(bool bBlocked)
+{
+	bMovementBlocked = bBlocked;
+	UpdateLocomotion();
 }
 
 void AStreetSpawner::PlacePlayerAtStart()
@@ -340,8 +347,11 @@ void AStreetSpawner::PlacePlayerAt(const FVector& Location, float Yaw)
 	{
 		return;
 	}
-	const FVector Head = PC->PlayerCameraManager->GetCameraLocation();
-	const float HeadYaw = PC->PlayerCameraManager->GetCameraRotation().Yaw;
+	// The camera component moves with the pawn at once; the camera manager only catches up next frame, so two
+	// placements in one frame (horde: start, then post) would compound the offset if we read it.
+	const UCameraComponent* Camera = Pawn->FindComponentByClass<UCameraComponent>();
+	const FVector Head = Camera ? Camera->GetComponentLocation() : PC->PlayerCameraManager->GetCameraLocation();
+	const float HeadYaw = Camera ? Camera->GetComponentRotation().Yaw : PC->PlayerCameraManager->GetCameraRotation().Yaw;
 
 	// Turn the play space so the player faces Yaw, then move it so the head is over Location.
 	const FRotator Turn(0.f, Yaw - HeadYaw, 0.f);
