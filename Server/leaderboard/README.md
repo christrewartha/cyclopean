@@ -13,6 +13,37 @@ A small leaderboard for the testers. It is a single Python file using only the s
 
 The server rejects impossible runs (score > kills x 600, or more than 3 kills/second) and limits each IP to 30 requests a minute. The shared key only stops casual tampering, because anyone who unpacks the APK can extract it. That's fine for a handful of friends.
 
+## Playtest telemetry, dashboard and Telegram
+
+Online matches (versus and horde) are recorded as they pass through the relay, so the game sends nothing extra.
+`telemetry.py` writes to `~/cyclopean/data/telemetry.sqlite3`: who joined which room and when, every shot,
+hit, kill, down, round and wave, and each player's head position twice a second. Solo runs only show up as
+leaderboard scores. Builds after v0.7 also send `map` and `ver` on join so matches know their level.
+
+- **Dashboard:** `https://cyclopean.christrewartha.com/stats`. It has an overview (players, accuracy, K/D, play
+  time per day, recent matches, solo runs), a replay of each match from above with kill feed, and heatmaps per map
+  showing time spent, shots, deaths and kills, filterable by player and mode.
+- **Telegram** (`notify.py`) posts joins and leaves, round results, horde game-overs and solo scores.
+  A leave waits 15 s, so a quick reconnect doesn't post anything.
+
+### Setup (once)
+
+1. **Telegram:** add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` to `~/cyclopean/.env` on the server.
+   To find the chat id, add the bot to the group, send a message, then look for `"chat":{"id":-...}` in
+   `https://api.telegram.org/bot<TOKEN>/getUpdates`.
+2. **Cloudflare Access** (Zero Trust, then Access, then Applications): create a self-hosted app for
+   `cyclopean.christrewartha.com`, path `stats`, with an Allow policy for your emails (One-time PIN login).
+   Then add these to `.env`:
+   - `CF_ACCESS_TEAM`: the `xyz` in `xyz.cloudflareaccess.com` (Settings, then Custom Pages / team domain)
+   - `CF_ACCESS_AUD`: the app's *Application Audience (AUD) Tag* (on the app's Overview / Basic information)
+
+   The server checks Cloudflare's signed token itself. Until both values are set, `/stats` answers 503.
+   The game's endpoints aren't under `/stats`, so they're unaffected.
+3. Redeploy (`Server/deploy.sh`). The startup log line confirms both settings:
+   `docker compose logs leaderboard | grep -i telegram`.
+
+To wipe the recorded matches: `docker compose down && rm data/telemetry.sqlite3* && docker compose up -d`.
+
 ## Deploying
 
 Live at **https://cyclopean.christrewartha.com**, running on `scaramanga.local` in `~/cyclopean`.

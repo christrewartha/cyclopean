@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cyclopean Playtests</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --surface-0: #0b0f16;
+    --surface-1: #121823;
+    --surface-2: #1a2230;
+    --line: #263042;
+    --grid: #1c2533;
+    --text-primary: #f0efec;
+    --text-secondary: #c3c2b7;
+    --text-muted: #8b8f98;
+    --accent: #ff5a3c;            /* game logo colour, chrome only - never data */
+    --team-red: #e66767;
+    --team-blue: #3987e5;
+    --mark-death: #d95926;
+    --mark-kill: #199e70;
+    --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--surface-0); color: var(--text-primary);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 24px; padding: 14px 16px; border-bottom: 1px solid var(--line);
+           position: sticky; top: 0; background: var(--surface-0); z-index: 5; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: .12em; color: var(--accent); }
+  header nav a { color: var(--text-secondary); text-decoration: none; margin-right: 16px; }
+  header nav a.on { color: var(--text-primary); border-bottom: 2px solid var(--accent); padding-bottom: 2px; }
+  main { max-width: 1180px; margin: 0 auto; padding: 16px; }
+  h2 { font-size: 15px; font-weight: 600; margin: 28px 0 10px; color: var(--text-primary); }
+  h2 small { font-weight: 400; color: var(--text-muted); margin-left: 8px; }
+  a { color: #86b6ef; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .tile { background: var(--surface-1); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .tile .k { color: var(--text-muted); font-size: 12px; }
+  .tile .v { font-size: 24px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .card { background: var(--surface-1); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th { text-align: left; font-weight: 500; color: var(--text-muted); font-size: 12px; padding: 6px 10px;
+       border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: 7px 10px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+  td.n, th.n { text-align: right; }
+  tr.link { cursor: pointer; }
+  tr.link:hover td { background: var(--surface-2); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; }
+  .muted { color: var(--text-muted); }
+  .empty { color: var(--text-muted); padding: 20px; text-align: center; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  select, button { background: var(--surface-2); color: var(--text-primary); border: 1px solid var(--line);
+                   border-radius: 6px; padding: 6px 10px; font: inherit; }
+  button { cursor: pointer; }
+  button:hover, select:hover { border-color: var(--text-muted); }
+  .chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
+          border: 1px solid var(--line); background: var(--surface-2); cursor: pointer; user-select: none; }
+  .chip input { display: none; }
+  .chip:has(input:not(:checked)) { opacity: .45; }
+  .sw { width: 12px; height: 12px; display: inline-block; border-radius: 2px; }
+  .mapwrap { position: relative; background: var(--surface-1); border: 1px solid var(--line); border-radius: 8px; }
+  canvas.map { display: block; width: 100%; }
+  .scale { position: absolute; left: 10px; bottom: 8px; color: var(--text-muted); font-size: 11px; pointer-events: none; }
+  .compass { position: absolute; right: 10px; top: 8px; color: var(--text-muted); font-size: 11px; pointer-events: none; }
+  input[type=range] { flex: 1; min-width: 160px; accent-color: var(--text-secondary); }
+  .feed { max-height: 360px; overflow-y: auto; }
+  .feed div { padding: 5px 8px; border-bottom: 1px solid var(--grid); cursor: pointer; }
+  .feed div:hover { background: var(--surface-2); }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr); gap: 16px; }
+  @media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+  #tip { position: fixed; pointer-events: none; z-index: 20; background: var(--surface-2); border: 1px solid var(--line);
+         border-radius: 6px; padding: 6px 9px; font-size: 12px; color: var(--text-primary); display: none;
+         box-shadow: 0 4px 16px rgba(0,0,0,.4); max-width: 260px; }
+  #tip .muted { font-size: 11px; }
+  svg text { fill: var(--text-muted); font-size: 11px; }
+  /* Phones: every table row becomes a card - name on top, the numbers in a labelled grid. */
+  @media (max-width: 600px) {
+    main { padding: 12px 16px; }
+    header { gap: 14px; }
+    .card.scroll { padding: 4px 12px; }
+    table.cards, table.cards tbody, table.cards tr, table.cards td { display: block; }
+    table.cards tr:first-child { display: none; }
+    table.cards tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 12px;
+                     padding: 12px 0; border-bottom: 1px solid var(--line); }
+    table.cards tr:last-child { border-bottom: 0; }
+    table.cards td { border: 0; padding: 0; white-space: normal; text-align: left; }
+    table.cards td::before { content: attr(data-label); display: block; color: var(--text-muted); font-size: 11px; }
+    table.cards td.head { grid-column: 1 / -1; font-size: 16px; }
+    table.cards td.head::before, table.cards td:empty { display: none; }
+    table.cards td.wide { grid-column: 1 / -1; }
+    tr.link:hover td { background: none; }
+    tr.link td.head::after { content: "›"; float: right; color: var(--text-muted); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>CYCLOPEAN</h1>
+  <nav><a href="#" data-nav="overview">Overview</a><a href="#heatmap" data-nav="heatmap">Heatmaps</a></nav>
+</header>
+<main id="view"><p class="empty">Loading…</p></main>
+<div id="tip"></div>
+
+<script>
+"use strict";
+// ---------- helpers ----------
+const $ = (s, el = document) => el.querySelector(s);
+const view = $("#view"), tip = $("#tip");
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+async function api(path) {
+  const r = await fetch("/stats/api/" + path, { credentials: "same-origin" });
+  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  return r.json();
+}
+function dur(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return h ? `${h} h ${String(m).padStart(2, "0")} m` : m ? `${m} m` : `${s} s`;
+}
+const clock = sec => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
+const when = ts => ts ? new Date(ts * 1000).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "–";
+const ago = ts => { const d = Date.now() / 1000 - ts; return d < 3600 ? `${Math.max(1, Math.round(d / 60))} min ago` : d < 86400 ? `${Math.round(d / 3600)} h ago` : `${Math.round(d / 86400)} d ago`; };
+const pct = (a, b) => b ? `${Math.round(100 * a / b)}%` : "–";
+const num = n => (n ?? 0).toLocaleString();
+const mapLabel = m => m ? m.replace(/^L_/, "") : "unknown";
+const teamColor = t => t === "blue" ? css("--team-blue") : css("--team-red");
+const SERIES = ["--series-1", "--series-2", "--series-3", "--series-4"];
+
+function showTip(html, x, y) {
+  tip.innerHTML = html; tip.style.display = "block";
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  tip.style.left = Math.min(window.innerWidth - w - 8, x + 14) + "px";
+  tip.style.top = (y + h + 20 > window.innerHeight ? y - h - 10 : y + 14) + "px";
+}
+const hideTip = () => tip.style.display = "none";
+// Copies each column heading onto its cells (data-label), for the phone card layout.
+function cardify(root = view) {
+  root.querySelectorAll("table").forEach(t => {
+    t.classList.add("cards");
+    const heads = [...t.rows[0].cells].map(c => c.textContent);
+    [...t.rows].slice(1).forEach(r => [...r.cells].forEach((c, i) => { c.dataset.label = heads[i] || ""; if (i === 0) c.classList.add("head"); }));
+  });
+}
+
+// ---------- top-down map canvas (Unreal top view: +X up, +Y right) ----------
+class MapView {
+  constructor(canvas, onDraw) {
+    this.canvas = canvas; this.ctx = canvas.getContext("2d"); this.onDraw = onDraw; this.targets = []; this.cellHover = null;
+    new ResizeObserver(() => this.draw()).observe(canvas);
+    canvas.addEventListener("mousemove", e => this.hover(e));
+    canvas.addEventListener("mouseleave", hideTip);
+    canvas.addEventListener("click", e => this.hover(e));   // phones: tap a marker or cell to see it
+  }
+  setBounds(points) {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const [x, y] of points) { if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; }
+    if (!isFinite(minX)) { minX = -1000; maxX = 1000; minY = -1000; maxY = 1000; }
+    const pad = Math.max(200, 0.06 * Math.max(maxX - minX, maxY - minY));
+    this.b = { minX: minX - pad, maxX: maxX + pad, minY: minY - pad, maxY: maxY + pad };
+  }
+  layout() {
+    const w = this.canvas.clientWidth || 600, b = this.b;
+    const aspect = (b.maxX - b.minX) / (b.maxY - b.minY);
+    const h = Math.round(Math.min(Math.max(w * aspect, 320), Math.max(420, window.innerHeight * 0.72)));
+    const dpr = window.devicePixelRatio || 1;
+    if (this.canvas.width !== Math.round(w * dpr) || this.canvas.height !== Math.round(h * dpr)) {
+      this.canvas.width = Math.round(w * dpr); this.canvas.height = Math.round(h * dpr); this.canvas.style.height = h + "px";
+    }
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.w = w; this.h = h;
+    this.s = Math.min(w / (b.maxY - b.minY), h / (b.maxX - b.minX));
+    this.ox = (w - (b.maxY - b.minY) * this.s) / 2; this.oy = (h - (b.maxX - b.minX) * this.s) / 2;
+  }
+  sx(y) { return this.ox + (y - this.b.minY) * this.s; }
+  sy(x) { return this.oy + (this.b.maxX - x) * this.s; }
+  draw() {
+    if (!this.b) return;
+    this.layout();
+    const { ctx, w, h } = this;
+    ctx.clearRect(0, 0, w, h);
+    // Recessive 10 m grid (Unreal units are cm).
+    ctx.strokeStyle = css("--grid"); ctx.lineWidth = 1; ctx.beginPath();
+    for (let y = Math.ceil(this.b.minY / 1000) * 1000; y <= this.b.maxY; y += 1000) { const p = Math.round(this.sx(y)) + .5; ctx.moveTo(p, 0); ctx.lineTo(p, h); }
+    for (let x = Math.ceil(this.b.minX / 1000) * 1000; x <= this.b.maxX; x += 1000) { const p = Math.round(this.sy(x)) + .5; ctx.moveTo(0, p); ctx.lineTo(w, p); }
+    ctx.stroke();
+    this.targets = [];
+    this.onDraw(ctx, this);
+  }
+  // Hover: nearest marker within its hit radius, else the heat cell under the cursor.
+  hover(e) {
+    const r = this.canvas.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    let best = null, bestD = Infinity;
+    for (const t of this.targets) { const d = Math.hypot(t.x - mx, t.y - my); if (d < (t.r || 9) && d < bestD) { best = t; bestD = d; } }
+    if (best) return showTip(best.html, e.clientX, e.clientY);
+    const cell = this.cellHover && this.cellHover(mx, my);
+    cell ? showTip(cell, e.clientX, e.clientY) : hideTip();
+  }
+  // Markers: 2px surface ring under every overlapping mark.
+  cross(x, y, color, size = 5) {
+    const c = this.ctx; c.lineCap = "round";
+    for (const [col, lw] of [[css("--surface-1"), 5], [color, 2.2]]) {
+      c.strokeStyle = col; c.lineWidth = lw; c.beginPath();
+      c.moveTo(x - size, y - size); c.lineTo(x + size, y + size); c.moveTo(x + size, y - size); c.lineTo(x - size, y + size); c.stroke();
+    }
+  }
+  disc(x, y, color, r = 4.5) {
+    const c = this.ctx; c.beginPath(); c.arc(x, y, r + 2, 0, 7); c.fillStyle = css("--surface-1"); c.fill();
+    c.beginPath(); c.arc(x, y, r, 0, 7); c.fillStyle = color; c.fill();
+  }
+}
+
+// Sequential blue ramp for the dark surface: low -> recedes, high -> bright.
+const HEAT = ["#104281", "#184f95", "#1c5cab", "#256abf", "#2a78d6", "#3987e5", "#5598e7", "#6da7ec", "#86b6ef", "#9ec5f4", "#b7d3f6", "#cde2fb"];
+
+function drawHeat(ctx, mv, points, sampleSeconds, cell = 7) {
+  const counts = new Map();
+  let max = 0;
+  for (const [x, y] of points) {
+    const k = Math.floor(mv.sx(y) / cell) + "," + Math.floor(mv.sy(x) / cell);
+    const c = (counts.get(k) || 0) + 1; counts.set(k, c); if (c > max) max = c;
+  }
+  const lmax = Math.log1p(max);
+  for (const [k, c] of counts) {
+    const [i, j] = k.split(",").map(Number);
+    ctx.fillStyle = HEAT[Math.min(HEAT.length - 1, Math.floor(Math.log1p(c) / lmax * (HEAT.length - 1e-9)))];
+    ctx.fillRect(i * cell, j * cell, cell - 1, cell - 1);   // 1px surface gap between cells
+  }
+  mv.cellHover = (mx, my) => {
+    const c = counts.get(Math.floor(mx / cell) + "," + Math.floor(my / cell));
+    return c ? `<b>≈ ${dur(c * sampleSeconds)}</b> spent here<div class="muted">${c} position samples</div>` : null;
+  };
+}
+
+// ---------- routing ----------
+function route() {
+  hideTip();
+  const [path, query] = location.hash.replace(/^#\/?/, "").split("?");
+  const params = new URLSearchParams(query || "");
+  const page = path.split("/")[0] || "overview";
+  document.querySelectorAll("[data-nav]").forEach(a => a.classList.toggle("on", a.dataset.nav === (page === "match" ? "overview" : page)));
+  const run = page === "match" ? showMatch(+path.split("/")[1]) : page === "heatmap" ? showHeatmap(params) : showOverview();
+  run.catch(err => { view.innerHTML = `<p class="empty">Couldn't load: ${esc(err.message)}</p>`; });
+}
+window.addEventListener("hashchange", route);
+document.addEventListener("click", e => { if (!e.target.closest("canvas, svg")) hideTip(); });
+
+// ---------- overview ----------
+async function showOverview() {
+  const d = await api("overview");
+  const total = d.players.reduce((a, p) => a + (p.seconds || 0), 0);
+  const last = Math.max(0, ...d.players.map(p => p.last_seen || 0));
+  view.innerHTML = `
+    <div class="tiles">
+      <div class="tile"><div class="k">Players</div><div class="v">${d.players.length}</div></div>
+      <div class="tile"><div class="k">Online matches</div><div class="v">${d.matches.length}</div></div>
+      <div class="tile"><div class="k">Time played online</div><div class="v">${dur(total)}</div></div>
+      <div class="tile"><div class="k">Last played</div><div class="v">${last ? ago(last) : "–"}</div></div>
+    </div>
+    <h2>Time played per day <small>online, all players, last 30 days</small></h2>
+    <div class="card"><div id="days"></div></div>
+    <h2>Players</h2>
+    <div class="card scroll">${playersTable(d.players)}</div>
+    <h2>Recent matches <small>click one for the replay</small></h2>
+    <div class="card scroll">${matchesTable(d.matches)}</div>
+    <h2>Heatmaps</h2>
+    <div class="row">${d.maps.length ? d.maps.map(m => `<a class="chip" href="#heatmap?map=${encodeURIComponent(m.map)}&mode=${m.mode}">${esc(mapLabel(m.map))} · ${m.mode} <span class="muted">${m.matches}</span></a>`).join("") : '<span class="muted">Nothing recorded yet.</span>'}</div>
+    <h2>Recent solo runs <small>from the leaderboard</small></h2>
+    <div class="card scroll">${soloTable(d.solo)}</div>`;
+  cardify();
+  const daysEl = $("#days");
+  new ResizeObserver(() => drawDays(daysEl, d.days)).observe(daysEl);
+  view.querySelectorAll("tr[data-match]").forEach(tr => tr.onclick = () => location.hash = "#match/" + tr.dataset.match);
+}
+
+function playersTable(players) {
+  if (!players.length) return '<p class="empty">No online sessions recorded yet.</p>';
+  return `<table><tr><th>Name</th><th>Last seen</th><th class="n">Time played</th><th class="n">Matches</th>
+    <th class="n">Versus K / D</th><th class="n">Accuracy</th><th class="n">Headshots</th><th class="n">Horde kills</th><th class="n">Downs</th><th>Build</th></tr>
+    ${players.map(p => `<tr><td><b>${esc(p.name)}</b></td><td>${ago(p.last_seen)}</td><td class="n">${dur(p.seconds)}</td>
+      <td class="n">${p.matches}</td><td class="n">${p.kills} / ${p.deaths}</td>
+      <td class="n" title="${p.hits + p.ehits} hits from ${p.shots} shots">${pct(p.hits + p.ehits, p.shots)}</td>
+      <td class="n" title="versus hits that were headshots">${pct(p.heads, p.hits)}</td>
+      <td class="n">${num(p.ekills)}</td><td class="n">${p.downs}</td><td class="muted">${esc(p.ver || "")}</td></tr>`).join("")}</table>`;
+}
+
+function playerList(s) {
+  return (s || "").split(",").filter(Boolean).map(x => { const [n, t] = x.split(":"); return `<span class="dot" style="background:${teamColor(t)}"></span>${esc(n)}`; }).join("&nbsp; ");
+}
+
+function matchesTable(matches) {
+  if (!matches.length) return '<p class="empty">No matches yet. Start a versus or horde room and they show up here.</p>';
+  return `<table><tr><th>When</th><th>Room</th><th>Mode</th><th>Map</th><th>Players</th><th>Result</th><th class="n">Length</th></tr>
+    ${matches.map(m => {
+      const result = m.mode === "horde"
+        ? (m.best_wave != null ? `wave ${m.best_wave} · ${num(m.best_score)} pts` : "–")
+        : (m.rounds ? `rounds: red ${m.red_wins || 0} – ${m.blue_wins || 0} blue` : "no rounds finished");
+      return `<tr class="link" data-match="${m.id}"><td>${when(m.started_at)}</td><td>${esc(m.room)}</td><td>${m.mode}</td>
+        <td>${esc(mapLabel(m.map))}</td><td class="wide">${m.mode === "horde" ? esc((m.players || "").replace(/:\w+/g, "").replace(/,/g, ", ")) : playerList(m.players)}</td>
+        <td class="wide">${result}</td><td class="n">${m.ended_at ? dur(m.ended_at - m.started_at) : "live"}</td></tr>`;
+    }).join("")}</table>`;
+}
+
+function soloTable(runs) {
+  if (!runs.length) return '<p class="empty">No solo runs yet.</p>';
+  return `<table><tr><th>When</th><th>Name</th><th>Level</th><th class="n">Score</th><th class="n">Kills</th><th class="n">Time</th><th>Build</th></tr>
+    ${runs.map(r => `<tr><td>${when(r.created_at)}</td><td><b>${esc(r.name)}</b></td><td>${esc(r.mode.replace("_gun", " (gun)"))}</td>
+      <td class="n">${num(r.score)}</td><td class="n">${r.kills}</td><td class="n">${dur(r.duration)}</td><td class="muted">${esc(r.version)}</td></tr>`).join("")}</table>`;
+}
+
+// Single series bar chart: no legend (the heading names it), hover tooltip per bar.
+function drawDays(el, days) {
+  if (el.clientWidth === el._w) return;   // ResizeObserver: only redraw when the width really changed
+  el._w = el.clientWidth;
+  const byDay = new Map(days.map(d => [d.day, d]));
+  const list = [];
+  for (let i = 29; i >= 0; i--) {
+    const dt = new Date(Date.now() - i * 86400000);
+    const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+    list.push({ key, dt, ...(byDay.get(key) || { seconds: 0, players: 0 }) });
+  }
+  const W = Math.max(320, el.clientWidth), H = 150, L = 36, B = 22, T = 8;
+  const maxMin = Math.max(10, ...list.map(d => d.seconds / 60));
+  const step = maxMin > 120 ? 60 : maxMin > 40 ? 20 : 10;
+  const top = Math.ceil(maxMin / step) * step;
+  const bw = (W - L) / list.length, y = v => T + (H - T - B) * (1 - v / top);
+  let svg = `<svg width="${W}" height="${H}" role="img" aria-label="Minutes played per day">`;
+  for (let v = 0; v <= top; v += step) svg += `<line x1="${L}" x2="${W}" y1="${y(v)}" y2="${y(v)}" stroke="${css("--grid")}"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${v >= 60 && v % 60 === 0 ? v / 60 + "h" : v + "m"}</text>`;
+  list.forEach((d, i) => {
+    const x = L + i * bw + 1, w = Math.max(2, bw - 2), v = d.seconds / 60, top_ = y(v), h = y(0) - top_;
+    if (h > 0) {   // 4px rounded data-end, square at the baseline
+      const r = Math.min(4, w / 2, h);
+      svg += `<path d="M${x},${y(0)} V${top_ + r} q0,-${r} ${r},-${r} H${x + w - r} q${r},0 ${r},${r} V${y(0)} Z" fill="${css("--series-1")}"/>`;
+    }
+    svg += `<rect x="${L + i * bw}" y="${T}" width="${bw}" height="${H - T - B}" fill="transparent" data-i="${i}"/>`;
+    const every = bw < 11 ? 10 : 5;
+    if ((list.length - 1 - i) % every === 0) svg += `<text x="${i === list.length - 1 ? x + w : x + w / 2}" y="${H - 6}" text-anchor="${i === list.length - 1 ? "end" : "middle"}">${d.dt.toLocaleDateString([], { day: "numeric", month: "short" })}</text>`;
+  });
+  el.innerHTML = svg + "</svg>";
+  el.querySelectorAll("rect[data-i]").forEach(r => {
+    r.onmousemove = e => { const d = list[+r.dataset.i]; showTip(`<b>${d.dt.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}</b><br>${d.seconds ? dur(d.seconds) : "no play"}${d.players ? `<div class="muted">${d.players} player${d.players > 1 ? "s" : ""}</div>` : ""}`, e.clientX, e.clientY); };
+    r.onmouseleave = hideTip;
+    r.onclick = r.onmousemove;
+  });
+}
+
+// ---------- heatmap ----------
+async function showHeatmap(params) {
+  const overview = await api("overview");
+  const maps = overview.maps;
+  if (!maps.length) { view.innerHTML = '<p class="empty">Nothing recorded yet. Heatmaps appear after the first online match.</p>'; return; }
+  const map = params.has("map") ? params.get("map") : maps[0].map;
+  const mode = params.get("mode") || "", name = params.get("name") || "";
+  const d = await api(`heatmap?map=${encodeURIComponent(map)}&mode=${encodeURIComponent(mode)}&name=${encodeURIComponent(name)}`);
+  const mapNames = [...new Set(maps.map(m => m.map))];
+  view.innerHTML = `
+    <div class="row">
+      <select id="f-map">${mapNames.map(m => `<option value="${esc(m)}" ${m === map ? "selected" : ""}>${esc(mapLabel(m))}</option>`).join("")}</select>
+      <select id="f-mode"><option value="">All modes</option>${["versus", "horde"].map(m => `<option ${m === mode ? "selected" : ""}>${m}</option>`).join("")}</select>
+      <select id="f-name"><option value="">All players</option>${d.names.map(n => `<option ${n === name ? "selected" : ""}>${esc(n)}</option>`).join("")}</select>
+    </div>
+    <div class="row" id="layers">
+      <label class="chip"><input type="checkbox" value="pos" checked><span class="sw" style="background:linear-gradient(90deg,${HEAT[1]},${HEAT[11]})"></span>Time spent</label>
+      <label class="chip"><input type="checkbox" value="shots"><span class="sw" style="background:${css("--text-secondary")};height:2px"></span>Shots</label>
+      <label class="chip"><input type="checkbox" value="deaths" checked><span style="color:${css("--mark-death")};font-weight:700">✕</span>Deaths / downs</label>
+      <label class="chip"><input type="checkbox" value="kills" checked><span class="dot" style="background:${css("--mark-kill")};margin:0"></span>Kills (where the shooter stood)</label>
+    </div>
+    <div class="mapwrap"><canvas class="map" id="heat"></canvas><span class="scale">grid = 10 m</span><span class="compass">top view · +X up</span></div>
+    <p class="muted">${dur(d.pos.length * d.sample_seconds)} of movement · ${d.deaths.length} deaths/downs · ${d.kills.length} kills · ${d.shots.length} shots${d.pos.length >= 150000 ? " (latest 150k positions)" : ""}</p>`;
+  const go = () => location.hash = `#heatmap?map=${encodeURIComponent($("#f-map").value)}&mode=${$("#f-mode").value}&name=${encodeURIComponent($("#f-name").value)}`;
+  ["#f-map", "#f-mode", "#f-name"].forEach(s => $(s).onchange = go);
+  const on = new Set(["pos", "deaths", "kills"]);
+  const mv = new MapView($("#heat"), (ctx, mv) => {
+    mv.cellHover = null;
+    if (on.has("pos")) drawHeat(ctx, mv, d.pos, d.sample_seconds);
+    if (on.has("shots")) {
+      ctx.strokeStyle = "rgba(240,239,236,0.14)"; ctx.lineWidth = 1; ctx.beginPath();
+      for (const [ax, ay, bx, by] of d.shots) { ctx.moveTo(mv.sx(ay), mv.sy(ax)); ctx.lineTo(mv.sx(by), mv.sy(bx)); }
+      ctx.stroke();
+    }
+    if (on.has("kills")) for (const [x, y, killer, victim, t] of d.kills) {
+      const px = mv.sx(y), py = mv.sy(x); mv.disc(px, py, css("--mark-kill"));
+      mv.targets.push({ x: px, y: py, html: `<b>${esc(killer)}</b> killed ${victim === "enemy" ? "an enemy" : esc(victim)}<div class="muted">${when(t)}</div>` });
+    }
+    if (on.has("deaths")) for (const [x, y, victim, killer, t] of d.deaths) {
+      const px = mv.sx(y), py = mv.sy(x); mv.cross(px, py, css("--mark-death"));
+      mv.targets.push({ x: px, y: py, html: `<b>${esc(victim)}</b> ${killer ? "killed by " + esc(killer) : "went down"}<div class="muted">${when(t)}</div>` });
+    }
+  });
+  mv.setBounds(d.pos.length ? d.pos : d.deaths.concat(d.kills));
+  mv.draw();
+  $("#layers").onchange = e => { e.target.checked ? on.add(e.target.value) : on.delete(e.target.value); mv.draw(); };
+}
+
+// ---------- match + replay ----------
+async function showMatch(id) {
+  const d = await api("match?id=" + id);
+  const m = d.match, horde = m.mode === "horde";
+  const C = Object.fromEntries(d.columns.map((c, i) => [c, i]));
+  const ev = d.events, start = m.started_at;
+  const end = m.ended_at || Math.max(start + 1, ...ev.map(e => e[C.t]));
+  const sessions = new Map(d.sessions.map((s, i) => [s.id, { ...s, i }]));
+  const color = s => horde ? css(SERIES[s.i % SERIES.length]) : teamColor(s.team);
+  const nameOf = id => sessions.get(id)?.name ?? "?";
+
+  // Per-player numbers (a player who rejoined has several sessions: group by name).
+  const per = new Map();
+  for (const s of d.sessions) if (!per.has(s.name)) per.set(s.name, { s, time: 0, shots: 0, hits: 0, heads: 0, dmg: 0, kills: 0, deaths: 0, ehits: 0, ekills: 0, downs: 0 });
+  for (const s of d.sessions) per.get(s.name).time += (s.left_at || end) - s.joined_at;
+  const tracks = new Map();   // session id -> [[t, x, y, yaw]]
+  for (const e of ev) {
+    const p = per.get(nameOf(e[C.session_id])); const k = e[C.kind];
+    if (k === "pos") { if (!tracks.has(e[C.session_id])) tracks.set(e[C.session_id], []); tracks.get(e[C.session_id]).push([e[C.t], e[C.x], e[C.y], e[C.yaw]]); continue; }
+    if (!p) continue;
+    if (k === "shot") p.shots++;
+    else if (k === "hit") { p.hits++; p.heads += e[C.head] ? 1 : 0; p.dmg += e[C.value] || 0; }
+    else if (k === "death") { p.deaths++; const killer = per.get(nameOf(e[C.other_id])); if (killer && e[C.other_id]) killer.kills++; }
+    else if (k === "ehit") p.ehits++;
+    else if (k === "ekill") p.ekills++;
+    else if (k === "down") p.downs++;
+  }
+  const deaths = ev.filter(e => e[C.kind] === "death" || e[C.kind] === "down");
+  const headshotKill = e => ev.some(h => h[C.kind] === "hit" && h[C.session_id] === e[C.other_id] && h[C.other_id] === e[C.session_id] && h[C.head] && e[C.t] - h[C.t] < 1.5 && h[C.t] <= e[C.t]);
+
+  const statRows = [...per.entries()].map(([n, p]) => horde
+    ? `<tr><td><span class="dot" style="background:${color(sessions.get(p.s.id))}"></span><b>${esc(n)}</b></td><td class="n">${dur(p.time)}</td><td class="n">${p.ekills}</td><td class="n">${p.shots}</td><td class="n">${pct(p.ehits, p.shots)}</td><td class="n">${p.downs}</td></tr>`
+    : `<tr><td><span class="dot" style="background:${color(p.s)}"></span><b>${esc(n)}</b> <span class="muted">${p.s.team}</span></td><td class="n">${dur(p.time)}</td><td class="n">${p.kills}</td><td class="n">${p.deaths}</td><td class="n">${p.shots}</td><td class="n">${pct(p.hits, p.shots)}</td><td class="n">${pct(p.heads, p.hits)}</td><td class="n">${Math.round(p.dmg)}</td></tr>`).join("");
+  const rounds = d.rounds.map((r, i) => horde
+    ? `<div>Game ${i + 1}: wave <b>${r.wave ?? "–"}</b> · ${num(r.score)} pts · ${r.kills ?? 0} kills <span class="muted">${r.ended_at ? dur(r.ended_at - r.started_at) : "unfinished"}</span></div>`
+    : `<div>Round ${i + 1}: ${r.red != null ? `<span style="color:${css("--team-red")}">Red ${r.red}</span> – <span style="color:${css("--team-blue")}">${r.blue} Blue</span>` : "<span class='muted'>unfinished</span>"} <span class="muted">${r.ended_at ? dur(r.ended_at - r.started_at) : ""}</span></div>`).join("");
+
+  view.innerHTML = `
+    <p><a href="#">← Overview</a></p>
+    <h2 style="margin-top:0">${horde ? "Horde" : "Versus"} room ${esc(m.room)} · ${esc(mapLabel(m.map))} <small>${when(m.started_at)} · ${dur(end - start)}</small></h2>
+    <div class="card scroll"><table>${horde
+      ? '<tr><th>Player</th><th class="n">Time in</th><th class="n">Enemy kills</th><th class="n">Shots</th><th class="n">Accuracy</th><th class="n">Downs</th></tr>'
+      : '<tr><th>Player</th><th class="n">Time in</th><th class="n">Kills</th><th class="n">Deaths</th><th class="n">Shots</th><th class="n">Accuracy</th><th class="n">Headshots</th><th class="n">Damage</th></tr>'}${statRows}</table>
+      ${rounds ? `<div style="margin-top:10px;display:grid;gap:3px">${rounds}</div>` : ""}</div>
+    <h2>Replay <small>top view · trails show the last 10 s</small></h2>
+    <div class="row">
+      <button id="play">▶ Play</button>
+      <select id="speed"><option value="1">1×</option><option value="4" selected>4×</option><option value="16">16×</option></select>
+      <input type="range" id="scrub" min="0" max="${Math.ceil(end - start)}" step="0.5" value="0">
+      <span id="clock" class="muted" style="min-width:90px">0:00 / ${clock(end - start)}</span>
+    </div>
+    <div class="grid2">
+      <div class="mapwrap"><canvas class="map" id="replay"></canvas><span class="scale">grid = 10 m</span><span class="compass">top view · +X up</span></div>
+      <div class="card"><b>${horde ? "Downs" : "Kills"}</b> <span class="muted">click to jump</span>
+        <div class="feed" id="feed">${deaths.length ? deaths.map(e => `<div data-t="${e[C.t] - start}"><span class="muted">${clock(e[C.t] - start)}</span>&nbsp; ${
+          e[C.kind] === "down" ? `<b>${esc(nameOf(e[C.session_id]))}</b> went down`
+          : `<b style="color:${color(sessions.get(e[C.other_id]) || {})}">${esc(nameOf(e[C.other_id]))}</b> → <b style="color:${color(sessions.get(e[C.session_id]))}">${esc(nameOf(e[C.session_id]))}</b>${headshotKill(e) ? " 🎯" : ""}`}</div>`).join("") : '<p class="muted">None.</p>'}</div>
+        <p class="muted" style="font-size:12px;margin-bottom:0">${horde ? "" : "🎯 headshot · "}✕ marks where someone fell</p>
+      </div>
+    </div>`;
+
+  cardify();
+  let T = 0, playing = false, lastFrame = 0;
+  const shots = ev.filter(e => e[C.kind] === "shot");
+  const mv = new MapView($("#replay"), (ctx, mv) => {
+    const now = start + T;
+    for (const e of deaths) {   // where people fell so far; recent ones bright
+      if (e[C.t] > now || e[C.x] == null) continue;
+      const px = mv.sx(e[C.y]), py = mv.sy(e[C.x]);
+      ctx.globalAlpha = now - e[C.t] < 10 ? 1 : 0.35; mv.cross(px, py, css("--text-primary"), 4); ctx.globalAlpha = 1;
+      mv.targets.push({ x: px, y: py, html: `<b>${esc(nameOf(e[C.session_id]))}</b> ${e[C.kind] === "down" ? "went down" : "killed by " + esc(nameOf(e[C.other_id]))}<div class="muted">at ${clock(e[C.t] - start)}</div>` });
+    }
+    for (const e of shots) {    // shots in the last 0.4 s
+      if (e[C.t] > now || now - e[C.t] > 0.4 || e[C.x2] == null) continue;
+      const s = sessions.get(e[C.session_id]); ctx.strokeStyle = s ? color(s) : "#fff"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(mv.sx(e[C.y]), mv.sy(e[C.x])); ctx.lineTo(mv.sx(e[C.y2]), mv.sy(e[C.x2])); ctx.stroke();
+    }
+    for (const [sid, tr] of tracks) {
+      const s = sessions.get(sid); if (!s) continue;
+      let i = upper(tr, now) - 1; if (i < 0) continue;
+      const col = color(s);
+      ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.globalAlpha = 0.55; ctx.beginPath();
+      let j = i; for (; j >= 0 && now - tr[j][0] <= 10; j--) { const p = tr[j]; j === i ? ctx.moveTo(mv.sx(p[2]), mv.sy(p[1])) : ctx.lineTo(mv.sx(p[2]), mv.sy(p[1])); }
+      ctx.stroke(); ctx.globalAlpha = 1;
+      const p = tr[i]; if (now - p[0] > 3 || (s.left_at && now > s.left_at)) continue;   // gone or not sending
+      const px = mv.sx(p[2]), py = mv.sy(p[1]);
+      if (p[3] != null) {   // facing (yaw, degrees): Unreal X is up, Y is right
+        const a = p[3] * Math.PI / 180; ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.beginPath();
+        ctx.moveTo(px, py); ctx.lineTo(px + Math.sin(a) * 16, py - Math.cos(a) * 16); ctx.stroke();
+      }
+      mv.disc(px, py, col, 6);
+      ctx.fillStyle = css("--text-primary"); ctx.font = "600 12px system-ui"; ctx.fillText(s.name, px + 10, py - 8);
+      mv.targets.push({ x: px, y: py, r: 12, html: `<b>${esc(s.name)}</b> ${horde ? "" : s.team}` });
+    }
+  });
+  const all = []; for (const tr of tracks.values()) for (const p of tr) all.push([p[1], p[2]]);
+  mv.setBounds(all.length ? all : deaths.map(e => [e[C.x], e[C.y]]).filter(p => p[0] != null));
+  const scrub = $("#scrub"), clk = $("#clock"), playBtn = $("#play");
+  const seek = t => { T = Math.max(0, Math.min(end - start, t)); scrub.value = T; clk.textContent = `${clock(T)} / ${clock(end - start)}`; mv.draw(); };
+  scrub.oninput = () => seek(+scrub.value);
+  playBtn.onclick = () => {
+    playing = !playing; playBtn.textContent = playing ? "❚❚ Pause" : "▶ Play";
+    if (playing) { if (T >= end - start) seek(0); lastFrame = performance.now(); requestAnimationFrame(tick); }
+  };
+  function tick(now) {
+    if (!playing || !document.body.contains(scrub)) return;
+    seek(T + (now - lastFrame) / 1000 * +$("#speed").value); lastFrame = now;
+    if (T >= end - start) { playing = false; playBtn.textContent = "▶ Play"; return; }
+    requestAnimationFrame(tick);
+  }
+  $("#feed").onclick = e => { const row = e.target.closest("[data-t]"); if (row) seek(+row.dataset.t - 3); };
+  // Start on the first moment anyone moved, so the map isn't empty.
+  const firstPos = Math.min(...[...tracks.values()].map(tr => tr[0][0]));
+  seek(isFinite(firstPos) ? firstPos - start : 0);
+}
+// Index of the first sample with time > t (tracks are sorted by time).
+function upper(tr, t) { let lo = 0, hi = tr.length; while (lo < hi) { const mid = (lo + hi) >> 1; tr[mid][0] <= t ? lo = mid + 1 : hi = mid; } return lo; }
+
+route();
+</script>
+</body>
+</html>

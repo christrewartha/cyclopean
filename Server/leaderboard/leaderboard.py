@@ -13,6 +13,9 @@ Each mode (game level) has its own board. "mode" defaults to "arena" (builds bef
   GET  /healthz                  -> "ok"
   GET  /ws/v2/match  (WebSocket) -> versus relay (Red vs Blue), see relay.py
   GET  /ws/v1/match  (WebSocket) -> old 1v1 relay for v0.5 clients, see relay_v1.py
+  GET  /stats                    -> playtest dashboard (behind Cloudflare Access), see stats.py
+
+Online matches are recorded by telemetry.py (TELEMETRY_DB) and announced on Telegram by notify.py.
 
 The HMAC key ships inside the game, so it only stops casual junk, not a determined cheat. For a handful
 of testers that is the right trade-off; the plausibility checks below catch the obviously impossible.
@@ -35,8 +38,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import notify
 import relay
 import relay_v1
+import stats
+import telemetry
 
 SECRET = os.environ.get("LEADERBOARD_SECRET", "").encode("utf-8")
 DB_PATH = os.environ.get("LEADERBOARD_DB", "/data/leaderboard.sqlite3")
@@ -113,6 +119,17 @@ def insert_score(name, score, kills, duration, version, mode, ip):
     return higher + 1, best
 
 
+def recent_scores(limit):
+    """For the stats page: the latest solo runs (not just the bests)."""
+    with _db_lock:
+        rows = CONN.execute(
+            "SELECT name, mode, score, kills, duration, version, created_at FROM scores ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    keys = ("name", "mode", "score", "kills", "duration", "version", "created_at")
+    return [dict(zip(keys, row)) for row in rows]
+
+
 def rate_limited(ip):
     now = time.time()
     window = _rate.get(ip)
@@ -174,6 +191,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == relay.PATH and relay.is_upgrade(self):
             relay.handle(self, self.client_ip())
+            return
+        if stats.handle(self, url):
             return
         if url.path == "/healthz":
             data = b"ok"
@@ -247,6 +266,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         rank, best = insert_score(*values, ip)
         mode = values[5]
+        try:
+            notify.solo_score(values[0], mode, values[1], rank, best, values[2], values[3])
+        except Exception as e:  # noqa: BLE001 - a notification problem must not lose the score
+            print(f"notify failed: {e!r}", flush=True)
         self.send_json(200, {"rank": rank, "best": best, "top": top_scores(10, mode)})
 
     def log_message(self, fmt, *args):
@@ -257,6 +280,11 @@ def main():
     global CONN
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     CONN = db()
+    stats.recent_scores = recent_scores
+    telemetry.init()
+    print(f"Telegram notifications {'on' if notify.ENABLED else 'off'}; stats access "
+          f"{'OPEN (testing)' if stats.OPEN else 'Cloudflare Access' if stats.TEAM and stats.AUD else 'locked (not configured)'}",
+          flush=True)
     print(f"Cyclopean leaderboard on :{PORT}  db={DB_PATH}  signature={'on' if SECRET else 'OFF'}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 

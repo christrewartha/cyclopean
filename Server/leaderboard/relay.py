@@ -30,6 +30,9 @@ import struct
 import threading
 import time
 
+import notify
+import telemetry
+
 PROTOCOL = 2
 PATH = "/ws/v2/match"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -50,6 +53,15 @@ class Closed(Exception):
     pass
 
 
+def _safely(fn, *args):
+    """Telemetry and notifications are extras: a bug in them must never break a match."""
+    try:
+        return fn(*args)
+    except Exception as e:  # noqa: BLE001
+        print(f"relay: {getattr(fn, '__module__', '')}.{fn.__name__} failed: {e!r}", flush=True)
+        return None
+
+
 class Conn:
     def __init__(self, rfile, sock, ip):
         self.rfile = rfile    # the HTTP handler's buffered reader (may already hold the first frame)
@@ -61,6 +73,7 @@ class Conn:
         self.team = None
         self.name = "???"
         self.bot = False
+        self.joined_at = 0.0
         self.window_start = time.monotonic()
         self.window_count = 0
 
@@ -152,6 +165,7 @@ def _join(conn, room, name, team, bot):
         conn.id = data["next_id"]
         data["next_id"] += 1
         conn.room, conn.name, conn.team, conn.bot = room, name, team, bot
+        conn.joined_at = time.time()
         others = [p for p in data["players"].values()]
         data["players"][conn.id] = conn
     conn.send({"t": "joined", "room": room.split(":")[-1], "id": conn.id, "team": team, "players": [p.info() for p in others]})
@@ -164,17 +178,21 @@ def _join(conn, room, name, team, bot):
 def _leave(conn):
     if conn.room is None:
         return
+    room = conn.room
     with _rooms_lock:
-        data = _rooms.get(conn.room)
+        data = _rooms.get(room)
         others = []
         if data and data["players"].get(conn.id) is conn:
             del data["players"][conn.id]
             others = list(data["players"].values())
             if not others:
-                del _rooms[conn.room]
+                del _rooms[room]
         conn.room = None
     for p in others:
         p.send({"t": "left", "id": conn.id})
+    _safely(telemetry.left, conn, room)
+    _safely(notify.player_left, room, conn.name, conn.team, time.time() - conn.joined_at,
+            [(p.name, p.team) for p in others], conn.bot)
 
 
 def _others(conn):
@@ -250,7 +268,21 @@ def handle(handler, ip):
                     conn.send({"t": "error", "msg": error})
                     raise Closed()
                 print(f"relay: {name} joined {room} ({team}) as #{conn.id} from {ip} ({stats()})", flush=True)
+                _safely(telemetry.joined, conn, msg)
+                with _rooms_lock:
+                    everyone = [(p.name, p.team) for p in _rooms[room]["players"].values()] if room in _rooms else []
+                _safely(notify.player_joined, room, name, team, msg.get("map"), everyone, conn.bot)
             else:
+                round_end = _safely(telemetry.message, conn, msg)
+                if round_end:
+                    with _rooms_lock:
+                        everyone = [(p.name, p.team) for p in _rooms[conn.room]["players"].values() if not p.bot] \
+                            if conn.room in _rooms else []
+                    if round_end["mode"] == "versus":
+                        _safely(notify.round_over, conn.room, round_end["red"], round_end["blue"], everyone)
+                    else:
+                        _safely(notify.horde_over, conn.room, round_end["wave"], round_end["score"],
+                                round_end["kills"], everyone)
                 msg["from"] = conn.id
                 out = json.dumps(msg, separators=(",", ":")).encode("utf-8")
                 for p in _others(conn):

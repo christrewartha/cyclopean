@@ -1,9 +1,11 @@
 #include "MatchSubsystem.h"
 
 #include "Dom/JsonObject.h"
+#include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "IWebSocket.h"
 #include "LeaderboardConfig.h"
+#include "Misc/ConfigCacheIni.h"
 #include "Misc/DateTime.h"
 #include "Modules/ModuleManager.h"
 #include "Serialization/JsonReader.h"
@@ -196,6 +198,14 @@ void UMatchSubsystem::SendJoin()
 	{
 		JoinMessage->SetStringField(TEXT("mode"), Mode); // older relays ignore it (rooms then shared with versus)
 	}
+	// For the server's playtest stats (relay ignores them): which level, which build.
+	if (const UWorld* World = GetWorld())
+	{
+		JoinMessage->SetStringField(TEXT("map"), UWorld::RemovePIEPrefix(World->GetMapName()));
+	}
+	FString Version;
+	GConfig->GetString(TEXT("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings"), TEXT("VersionDisplayName"), Version, GEngineIni);
+	JoinMessage->SetStringField(TEXT("ver"), Version);
 	UE_LOG(LogMatch, Log, TEXT("Joining room %s as %s (%s)"), *Room, *Name, *TeamName(LocalTeam));
 	SendRaw(JoinMessage);
 }

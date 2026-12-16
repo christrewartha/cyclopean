@@ -4,6 +4,11 @@ services:
     restart: unless-stopped
     environment:
       LEADERBOARD_SECRET: ${LEADERBOARD_SECRET:?set LEADERBOARD_SECRET in .env}
+      # Optional, see README: Telegram notifications and the Cloudflare Access check for /stats.
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      CF_ACCESS_TEAM: ${CF_ACCESS_TEAM:-}
+      CF_ACCESS_AUD: ${CF_ACCESS_AUD:-}
     volumes:
       - ./data:/data
     ports:
